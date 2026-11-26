@@ -1,0 +1,11 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/core" },
+    { "path": "packages/providers" },
+    { "path": "packages/context" },
+    { "path": "packages/mcp" },
+    { "path": "apps/cli" },
+    { "path": "servers/fs-mcp" }
+  ]
+}

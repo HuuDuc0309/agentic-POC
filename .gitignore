@@ -1,0 +1,20 @@
+# Dependency + build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Secrets — never commit
+.env
+.env.local
+agent.config.json
+!agent.config.example.json
+
+# Agent workspace: recreated by `pnpm sandbox:reset`, never tracked
+sandbox/
+
+# Session transcripts contain conversation content
+sessions/
+
+# OS noise
+.DS_Store
+Thumbs.db

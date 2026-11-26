@@ -1,0 +1,13 @@
+{
+  "name": "@ai-agent/fs-mcp",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --build",
+    "start": "node --experimental-strip-types src/main.ts"
+  },
+  "dependencies": {
+    "@ai-agent/core": "workspace:*"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "agent": {
+    "baseUrl": "http://localhost:20128",
+    "apiKey": "sk-REPLACE_ME",
+    "model": "high",
+    "fallbackModel": "ag/claude-sonnet-4-6",
+    "cheapModel": "ag/gemini-3.8-flash"
+  }
+}
