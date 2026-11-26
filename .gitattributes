@@ -1,0 +1,5 @@
+# Normalize line endings so Biome and git agree.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary

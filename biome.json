@@ -3,6 +3,13 @@
   "files": {
     "includes": ["**", "!**/dist", "!**/node_modules", "!sandbox", "!fixtures"]
   },
+  "overrides": [
+    {
+      "includes": ["**/*.md"],
+      "formatter": { "enabled": false },
+      "linter": { "enabled": false }
+    }
+  ],
   "formatter": {
     "enabled": true,
     "indentStyle": "space",
