@@ -51,6 +51,7 @@ Mỗi mũi tên là một file. Đọc theo đúng thứ tự này sẽ dễ nh�
 | `packages/core/src/loop.ts` | logic | Vòng lặp agent: hỏi model → chạy tool → hỏi lại | `loop.test.ts` |
 | `apps/cli/src/tools.ts` | tool | `read_file`, `write_file` + chặn thoát sandbox | `tools.test.ts` |
 | `apps/cli/src/main.ts` | UI | CLI one-shot và REPL, in màu, giữ history | — (chạy tay) |
+| `apps/cli/src/trace.ts` | debug | In khung SSE thô + `TurnEvent` cạnh nhau | — (chạy tay) |
 
 Chia tầng như vậy để khi hỏng, bạn biết hỏng ở tầng nào:
 
@@ -200,7 +201,7 @@ gắn nhầm tool.
 
 ### Bước 7 — quyết định: dừng hay chạy tool
 
-`loop.ts:191`
+`loop.ts:192`
 
 ```ts
 if (stopReason !== "tool_use" || toolCalls.length === 0) {
@@ -434,7 +435,7 @@ sẽ tin một con số không đáng tin.
 
 ## Phần 5. Cách trace — xem cái gì đang xảy ra
 
-Có 5 mức trace, từ thô đến sâu.
+Có 5 mức trace, từ thô đến sâu. Trong thực tế 95% lỗi chỉ cần mức 1 và mức 3.
 
 ### Mức 1 — Đọc output của CLI (đủ 90% trường hợp)
 
@@ -461,20 +462,65 @@ $env:SHOW_THINKING="1"; corepack pnpm agent "Read src/greet.ts"; Remove-Item Env
 Chỉ có tác dụng với model combo như `high`. Chữ xám là `thinking_delta` — bình thường
 bị bỏ, chỉ hiện khi bật cờ.
 
-### Mức 3 — Xem wire thật bằng curl
+### Mức 3 — Xem wire thật: `pnpm trace` (khuyên dùng)
 
-Khi nghi parser sai, đừng đoán — nhìn dữ liệu gốc:
+Lệnh này in **cả hai tầng** cạnh nhau, nên bạn thấy ngay frame gốc và event đã chuẩn hoá:
 
 ```powershell
-curl -N -X POST "$env:NINE_ROUTER_BASE_URL/v1/messages" `
-  -H "content-type: application/json" `
-  -H "x-api-key: $env:NINE_ROUTER_KEY" `
-  -H "anthropic-version: 2023-06-01" `
-  -d '{\"model\":\"ag/claude-sonnet-4-6\",\"max_tokens\":50,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}'
+corepack pnpm trace "Say exactly: pong"              # cả hai
+corepack pnpm trace "Say exactly: pong" frames       # chỉ khung SSE thô
+corepack pnpm trace "Read src/math.ts" events        # chỉ TurnEvent + tool call
 ```
 
-`-N` tắt buffer của curl để thấy từng khung. So sánh output này với fixture trong
-`captures.ts`.
+Output `frames` (in từ `apps/cli/src/trace.ts`):
+
+```
+# 1  event=message_start
+    data={"type":"message_start","message":{...}}
+
+# 3  event=content_block_delta
+    data={"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"p"}}
+...
+total frames: 6
+```
+
+Output `events`:
+
+```
+{"type":"tool_use_start","index":0,"id":"toolu_...","name":"read_file"}
+{"type":"tool_use_delta","index":0,"partialJson":"{\"path\":\"src/math.ts\"}"}
+{"type":"usage","inputTokens":2322,"outputTokens":273,"estimated":true}
+{"type":"stop","reason":"end_turn"}
+  → running tool read_file {"path":"src/math.ts"}
+  ← result: /** Adds two numbers. Intentionally buggy...
+events: 105  turns: 2  stop: end_turn
+```
+
+Ba câu hỏi nó trả lời ngay:
+- **Gateway gửi gì?** → `frames`. Đối chiếu với `captures.ts`; nếu khác, đó là lý do
+  parser hỏng, không phải parser sai.
+- **Loop tiêu thụ gì?** → `events`. Nếu `tool_use_delta` không có mà vẫn có
+  `tool_use_start`, tham số sẽ rỗng và đó là manh mối.
+- **Ai trả `stop` sai?** → thấy `stop` đến từ `message_delta` hay từ lưới an toàn
+  `message_stop`.
+
+Ghi chú: `trace` chạy tool trong `sandbox/` giống CLI, nên path trong prompt phải
+tương đối với `sandbox/` (`src/math.ts`, không phải `apps/...`).
+
+### Mức 3b — curl trần (khi muốn thấy đúng byte thô)
+
+Nếu cần chắc chắn không có tầng nào của mình xen vào, gọi thẳng bằng curl. Lưu ý: biến
+`NINE_ROUTER_*` chỉ có trong `.env`, **không có** trong shell, nên phải truyền tay:
+
+```powershell
+$u = "http://160.187.229.104:20128"
+$k = (Get-Content .env | Select-String '^NINE_ROUTER_KEY=').ToString().Split('=',2)[1]
+curl.exe -N "$u/v1/messages" -H "content-type: application/json" -H "x-api-key: $k" `
+  -H "anthropic-version: 2023-06-01" `
+  --data-raw '{\"model\":\"ag/claude-sonnet-4-6\",\"max_tokens\":50,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}'
+```
+
+`-N` tắt buffer để thấy từng khung ngay khi đến.
 
 ### Mức 4 — Đọc test như tài liệu
 
@@ -576,6 +622,7 @@ corepack pnpm test                  # 41 test, offline, không cần key
 corepack pnpm typecheck             # tsc --build
 corepack pnpm lint                  # biome
 corepack pnpm sandbox:reset         # đưa sandbox về trạng thái hỏng sẵn
+corepack pnpm trace "Read src/math.ts"   # in frame thô + TurnEvent để debug
 
 # Chạy agent (cần .env)
 corepack pnpm agent "Read src/math.ts and explain the bug"

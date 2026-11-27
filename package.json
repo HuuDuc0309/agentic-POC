@@ -15,7 +15,8 @@
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "sandbox:reset": "node scripts/sandbox-reset.mjs",
-    "agent": "tsx --env-file=.env apps/cli/src/main.ts"
+    "agent": "tsx --env-file=.env apps/cli/src/main.ts",
+    "trace": "tsx --env-file=.env apps/cli/src/trace.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.3.6",
