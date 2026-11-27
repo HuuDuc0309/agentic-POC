@@ -121,6 +121,29 @@ corepack pnpm trace "Read src/math.ts" events        # chỉ TurnEvent + tool ca
 - `events` = loop tiêu thụ gì. Thiếu `tool_use_delta` = tham số tool sẽ rỗng.
 - `total frames: N` / `events: N  turns: N  stop: ...` / `usage: {...}` = dòng tổng kết.
 
+### 6b. Ghi toàn bộ luồng ra file JSON
+
+```powershell
+# bật cho một lần chạy
+$env:TRACE_FILE="trace.json"; corepack pnpm agent "Fix the bug in src/math.ts"; Remove-Item Env:\TRACE_FILE
+
+# hoặc bật lâu dài: bỏ dấu # ở dòng TRACE_FILE trong .env
+notepad .env
+
+# xem kết quả (file luôn nằm ở repo root)
+Get-Item trace.json | Select-Object Length
+(Get-Content trace.json -Raw | ConvertFrom-Json).records | Group-Object kind | Sort-Object Name
+```
+
+Kiểm tra trace đang bật hay tắt — dòng đầu của mỗi lần chạy:
+
+```
+trace: off (set TRACE_FILE=trace.json in .env to enable)
+trace: on -> E:\agentic-POC\trace.json
+```
+
+Chi tiết đầy đủ: `docs/phase1-trace-json.md`.
+
 ---
 
 ## 7. Đổi model

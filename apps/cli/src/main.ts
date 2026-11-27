@@ -34,6 +34,15 @@ const model = process.env.MODEL ?? "ag/claude-sonnet-4-6";
 const baseUrl = process.env.NINE_ROUTER_BASE_URL;
 const apiKey = process.env.NINE_ROUTER_KEY ?? process.env.ANTHROPIC_AUTH_TOKEN;
 const tracePath = process.env.TRACE_FILE;
+/**
+ * Trace paths resolve against the repo root, not the shell's cwd.
+ *
+ * A bare `TRACE_FILE=trace.json` used to land wherever the user happened to be
+ * standing (`sandbox/` after `cd sandbox`), which is exactly how a written trace
+ * looks lost. Anchoring to the repo root makes the location predictable; an
+ * absolute path still wins, because `resolve` ignores the base in that case.
+ */
+const traceFile = tracePath === undefined ? undefined : resolve(repoRoot, tracePath);
 
 const SYSTEM = [
   "You are a coding agent working inside a small sandbox repository.",
@@ -59,10 +68,13 @@ async function main(): Promise<void> {
   // Off by default: a trace holds every message including full file contents, so
   // it is opt-in via TRACE_FILE to keep normal runs cheap and to avoid writing a
   // file nobody asked for.
+  //
+  // Say so on stderr. Silence here is how "where is my log file?" happens: the
+  // feature is off, nothing complains, and the missing file looks like a bug.
   const trace =
-    tracePath === undefined
+    traceFile === undefined
       ? undefined
-      : new JsonFileTrace(tracePath, {
+      : new JsonFileTrace(traceFile, {
           app: "ai-agent",
           phase: 1,
           model,
@@ -70,6 +82,13 @@ async function main(): Promise<void> {
           sandboxDir,
           prompt: oneShot === "" ? "(repl)" : oneShot,
         });
+  if (trace === undefined) {
+    process.stderr.write("trace: off (set TRACE_FILE=trace.json in .env to enable)\n");
+  } else {
+    // Print the absolute path up front. A relative TRACE_FILE resolves against the
+    // current directory, so the file may not be where the user is looking.
+    process.stderr.write(`trace: on -> ${trace.path}\n`);
+  }
 
   const provider = new NineRouterProvider({ baseUrl, apiKey });
   const loop = new AgentLoop({

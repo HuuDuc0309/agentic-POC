@@ -12,24 +12,50 @@ Trace **tắt mặc định** vì nó chứa toàn bộ nội dung hội thoại
 môi trường `TRACE_FILE`:
 
 ```powershell
-# Cách 1: bật cho một lần chạy
-$env:TRACE_FILE="trace.json"; corepack pnpm agent "Fix the bug in src/math.ts"; Remove-Item Env:\TRACE_FILE
-
-# Cách 2: bật lâu dài — bỏ comment trong .env, mọi lần chạy đều ghi
+# Cách 1: bật lâu dài — bỏ comment trong .env, mọi lần chạy đều ghi
 notepad .env
 #   TRACE_FILE=trace.json
+
+# Cách 2: bật cho một lần chạy trong PowerShell hiện tại
+$env:TRACE_FILE="trace.json"; corepack pnpm agent "Fix the bug in src/math.ts"; Remove-Item Env:\TRACE_FILE
 ```
 
-Khi xong, stderr in ra:
+### Làm sao biết trace đang bật hay tắt
+
+Mỗi lần chạy, CLI in ra **stderr** một trong hai dòng:
+
+```
+trace: off (set TRACE_FILE=trace.json in .env to enable)
+trace: on -> E:\agentic-POC\trace.json
+```
+
+Khi xong:
 
 ```
 trace written: E:\agentic-POC\trace.json
 ```
 
-Có thể đặt đường dẫn khác: `$env:TRACE_FILE="traces/fix-bug.json"` — thư mục tự tạo.
+**Nếu bạn không thấy dòng `trace: on` → trace đang tắt, và sẽ không có file.**
+Đây là câu trả lời cho "sao chạy mà không thấy file log nào".
 
-> `trace*.json` nằm trong `.gitignore`. Đừng commit: file chứa nội dung file trong
-> sandbox và toàn bộ hội thoại.
+Bốn lý do thường gặp khi tưởng là có file mà không có:
+
+| Triệu chứng | Nguyên nhân | Cách sửa |
+|---|---|---|
+| Không có dòng `trace:` nào | Dòng `TRACE_FILE=` vẫn còn dấu `#` đầu dòng trong `.env` | Bỏ `#` trong `.env` |
+| In `trace: off` | `TRACE_FILE` chưa được set | Set như trên, hoặc sửa `.env` |
+| Tìm mãi không thấy file | File nằm ở repo root, không phải nơi bạn đứng | Đọc đường dẫn tuyệt đối ở dòng `trace: on ->` |
+| `git status` sạch trơn | `trace*.json` bị gitignore | Dùng `Get-ChildItem trace*.json` |
+
+> **Đường dẫn tương đối luôn tính từ repo root**, không phải thư mục bạn đang đứng.
+> `TRACE_FILE=trace.json` luôn cho `E:\agentic-POC\trace.json` dù bạn ở đâu.
+> Đường dẫn tuyệt đối (`E:\logs\x.json`) vẫn được tôn trọng.
+
+> `.env` là file **riêng** của bạn và bị gitignore. `.env.example` chỉ là mẫu, sửa nó
+> không ảnh hưởng gì tới lần chạy — phải sửa `.env`.
+
+> `trace*.json` nằm trong `.gitignore`. Nó chứa nội dung file trong sandbox và toàn bộ
+> hội thoại, nên không commit.
 
 ---
 
