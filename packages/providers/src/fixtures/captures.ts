@@ -1,5 +1,3 @@
-import { expect, test } from "vitest";
-
 /**
  * Golden SSE capture from the remote 9router, model `ag/claude-sonnet-4-6`.
  *
@@ -125,9 +123,32 @@ export const NON_STREAM_OPENAI_SHAPE = {
   usage: {},
 } as const;
 
-test("fixtures are non-empty and self-consistent", () => {
-  expect(SSE_TEXT_ONLY).toContain("message_stop");
-  expect(SSE_TOOL_USE).toContain("toolu_vrtx_");
-  expect(SSE_COMBO_THINKING).toContain("thinking_delta");
-  expect(NON_STREAM_OPENAI_SHAPE.choices[0]?.finish_reason).toBe("tool_calls");
-});
+/** Appends the same error frame to a text capture, for testing failure paths. */
+export const SSE_ERROR_MID_STREAM = `${SSE_TEXT_ONLY}event: error
+data: {"type":"error","error":{"type":"overloaded_error","message":"Upstream overloaded"}}
+
+`;
+
+/**
+ * Text capture with Vietnamese and an emoji, so a test can verify that a
+ * multi-byte character split across two TCP chunks survives decoding.
+ */
+export const SSE_MULTIBYTE = `event: message_start
+data: {"type":"message_start","message":{"id":"msg_03","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Xin chào 👋"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":10,"output_tokens":4}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`;

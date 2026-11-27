@@ -1,3 +1,4 @@
-export function packageName(): string {
-  return "@ai-agent/providers";
-}
+export * from "./anthropic.js";
+export * from "./fake.js";
+export * from "./nineRouter.js";
+export * from "./sse.js";
