@@ -1,0 +1,170 @@
+# Danh sách câu lệnh — copy/paste được
+
+> Chạy từ `E:\agentic-POC`. Máy này **chưa** `corepack enable` được (cần admin ghi
+> `C:\Program Files\nodejs`), nên mọi lệnh dùng dạng `corepack pnpm <script>`.
+> Nếu bạn đã enable thành công thì `pnpm <script>` cũng y hệt.
+
+---
+
+## 1. Cài đặt (chỉ một lần)
+
+```powershell
+cd E:\agentic-POC
+corepack pnpm install
+```
+
+Kỳ vọng: `Done in ...`. Có cảnh báo `Ignored build scripts: esbuild` — **bình thường**,
+tsx vẫn chạy.
+
+---
+
+## 2. Kiểm tra sức khoẻ (không cần mạng, không cần key)
+
+```powershell
+corepack pnpm test          # 41 test xanh
+corepack pnpm typecheck     # không in gì = OK
+corepack pnpm lint          # "Checked 47 files ... No fixes applied"
+```
+
+Chạy một file test cụ thể:
+
+```powershell
+npx vitest run packages/providers/src/sse.test.ts
+npx vitest run packages/core/src/loop.test.ts
+npx vitest run -t "trailing CR"                    # theo tên test
+```
+
+Sửa lỗi format tự động:
+
+```powershell
+corepack pnpm lint:fix
+```
+
+---
+
+## 3. Sandbox — nơi agent làm việc
+
+```powershell
+corepack pnpm sandbox:reset         # copy fixtures/sample-repo -> sandbox/
+cd sandbox; node --test; cd ..      # kỳ vọng: 1 pass, 2 fail  ← bug cố ý
+```
+
+> `sandbox/` bị gitignore và **bị reset mỗi lần chạy `pnpm agent`**.
+> Agent ghi file vào đây, không phải repo root hay `fixtures/`.
+> Nghĩa là: mọi file agent tạo ra sẽ **mất ở lần chạy agent tiếp theo**.
+> Muốn giữ, copy ra ngoài trước: `Copy-Item sandbox\<file> .`
+
+Sau khi agent sửa bug:
+
+```powershell
+cd sandbox; node --test; cd ..      # 3/3 pass
+```
+
+---
+
+## 4. Chạy agent (cần `.env` có key)
+
+```powershell
+# một phát, chỉ đọc
+corepack pnpm agent "Read src/math.ts and tell me what the bug is"
+
+# một phát, sửa thật
+corepack pnpm agent "Fix the bug in src/math.ts so all three tests pass"
+
+# kiểm chứng
+cd sandbox; node --test; cd ..
+```
+
+Kiểm tra `.env` trước nếu nghi thiếu key:
+
+```powershell
+Get-Content .env | Select-String "NINE_ROUTER|MODEL"
+```
+
+Nếu chưa có `.env`:
+
+```powershell
+Copy-Item .env.example .env
+notepad .env      # điền NINE_ROUTER_KEY
+```
+
+---
+
+## 5. REPL (nhiều lượt, giữ history)
+
+```powershell
+corepack pnpm agent
+# gõ câu hỏi, /exit để thoát
+```
+
+Dạng pipe để test tự động:
+
+```powershell
+@("Read src/math.ts", "Now fix it so add() works with negatives", "/exit") |
+  corepack pnpm agent
+```
+
+Kiểm chứng history được giữ: dòng `[N in / M out ...]` của lượt 2 phải có `N` lớn hơn lượt 1.
+
+---
+
+## 6. Trace — xem bên trong (lệnh hữu ích nhất khi debug)
+
+```powershell
+corepack pnpm trace "Say exactly: pong"              # cả hai tầng
+corepack pnpm trace "Say exactly: pong" frames       # chỉ khung SSE thô
+corepack pnpm trace "Read src/math.ts" events        # chỉ TurnEvent + tool call
+```
+
+Đọc output:
+- `frames` = gateway gửi gì. So với `packages/providers/src/fixtures/captures.ts`.
+- `events` = loop tiêu thụ gì. Thiếu `tool_use_delta` = tham số tool sẽ rỗng.
+- `total frames: N` / `events: N  turns: N  stop: ...` / `usage: {...}` = dòng tổng kết.
+
+---
+
+## 7. Đổi model
+
+```powershell
+$env:MODEL="high"; corepack pnpm agent "Read src/greet.ts"; Remove-Item Env:\MODEL
+$env:MODEL="ag/claude-sonnet-4-6"; corepack pnpm agent "Read src/greet.ts"; Remove-Item Env:\MODEL
+
+# xem model đang nghĩ gì (chỉ combo như `high` mới có thinking)
+$env:SHOW_THINKING="1"; corepack pnpm agent "Read src/greet.ts"; Remove-Item Env:\SHOW_THINKING
+```
+
+---
+
+## 8. Xem file agent đã ghi
+
+```powershell
+ls sandbox                                    # liệt kê sandbox
+Get-Content sandbox/fixtures-note.txt         # đọc một file
+git status --short                            # KHÔNG thấy sandbox/ (bị gitignore)
+git status --short --ignored | Select-String sandbox   # thấy nó
+```
+
+---
+
+## 9. Git
+
+```powershell
+git log --oneline
+git tag -l                    # phase-0 chưa có, phase-1 có
+git status --short
+```
+
+---
+
+## Thứ tự đề nghị cho lần đầu
+
+```powershell
+cd E:\agentic-POC
+corepack pnpm install
+corepack pnpm test
+corepack pnpm sandbox:reset
+cd sandbox; node --test; cd ..                 # thấy 1 pass / 2 fail
+corepack pnpm trace "Read src/math.ts" events  # thấy tool call thật
+corepack pnpm agent "Fix the bug in src/math.ts so all three tests pass"
+cd sandbox; node --test; cd ..                 # thấy 3 pass
+```
