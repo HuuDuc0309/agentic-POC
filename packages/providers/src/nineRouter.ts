@@ -8,12 +8,16 @@
  *   - Streaming is mandatory. With `stream: false` + tools, 9router answers with an
  *     OpenAI `chat.completion` shape that loses `usage`. Streaming keeps both.
  *   - `usage` only appears mid-stream, so it is read from the events, not headers.
+ *
+ * When `request.trace` is set, this file records the wire in full: the exact URL,
+ * headers and body sent, the status line, and every raw SSE frame received. The
+ * API key is redacted — a trace file is meant to be read and shared.
  */
 
 import type { ModelProvider, ToolSpec, TurnEvent, TurnMessage, TurnRequest } from "@ai-agent/core";
 
 import { anthropicEvents } from "./anthropic.js";
-import { parseSseStream, readBody } from "./sse.js";
+import { parseSseStream, readBody, type SseFrame } from "./sse.js";
 
 export interface NineRouterOptions {
   baseUrl: string;
@@ -39,6 +43,10 @@ function toWireTool(tool: ToolSpec): Record<string, unknown> {
     description: tool.description,
     input_schema: tool.inputSchema,
   };
+}
+
+function readHeader(value: string): string {
+  return value.length <= 8 ? `${value.slice(0, 2)}…` : `…${value.slice(-6)}`;
 }
 
 export class NineRouterProvider implements ModelProvider {
@@ -67,6 +75,23 @@ export class NineRouterProvider implements ModelProvider {
     if (request.tools.length > 0) body.tools = request.tools.map(toWireTool);
     if (request.temperature !== undefined) body.temperature = request.temperature;
 
+    const url = `${this.baseUrl}/v1/messages`;
+    const serialized = JSON.stringify(body);
+
+    request.trace?.record("http.request", {
+      method: "POST",
+      url,
+      // Redacted on purpose. The key lives in .env and must never reach a file
+      // that gets pasted into notes or committed.
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": readHeader(this.apiKey),
+        "anthropic-version": this.anthropicVersion,
+      },
+      body,
+      bodyBytes: Buffer.byteLength(serialized, "utf8"),
+    });
+
     const init: RequestInit = {
       method: "POST",
       headers: {
@@ -74,23 +99,45 @@ export class NineRouterProvider implements ModelProvider {
         "x-api-key": this.apiKey,
         "anthropic-version": this.anthropicVersion,
       },
-      body: JSON.stringify(body),
+      body: serialized,
     };
     if (request.signal !== undefined) init.signal = request.signal;
 
-    const response = await this.fetchImpl(`${this.baseUrl}/v1/messages`, init);
+    const startedAt = Date.now();
+    const response = await this.fetchImpl(url, init);
+    const elapsedMs = Date.now() - startedAt;
+
+    request.trace?.record("http.response", {
+      status: response.status,
+      statusText: response.statusText,
+      headers: Object.fromEntries(response.headers.entries()),
+      elapsedMs,
+    });
+
     if (!response.ok) {
       // Read the body: gateways put the real reason there, not in the status line.
       const detail = await response.text().catch(() => "");
+      request.trace?.record("http.error", { status: response.status, body: detail, elapsedMs });
       throw new Error(
         `9router ${response.status} ${response.statusText}${detail ? ` — ${truncate(detail, 400)}` : ""}`,
       );
     }
     if (response.body === null) {
+      request.trace?.record("http.error", {
+        status: response.status,
+        body: "empty body",
+        elapsedMs,
+      });
       throw new Error("9router returned an empty body");
     }
 
-    yield* anthropicEvents(parseSseStream(readBody(response.body)));
+    // Without a trace the hot path stays allocation-free: no wrapper generator.
+    const frames =
+      request.trace === undefined
+        ? parseSseStream(readBody(response.body))
+        : traceFrames(parseSseStream(readBody(response.body)), request.trace);
+
+    yield* anthropicEvents(frames);
   }
 
   /**
@@ -124,6 +171,17 @@ export class NineRouterProvider implements ModelProvider {
       // Fall through to the estimate.
     }
     return roughTokenEstimate(messages, tools);
+  }
+}
+
+/** Pass-through generator that records each raw frame before yielding it. */
+async function* traceFrames(
+  frames: AsyncIterable<SseFrame>,
+  trace: NonNullable<TurnRequest["trace"]>,
+): AsyncGenerator<SseFrame> {
+  for await (const frame of frames) {
+    trace.record("sse.frame", { event: frame.event, data: frame.data });
+    yield frame;
   }
 }
 

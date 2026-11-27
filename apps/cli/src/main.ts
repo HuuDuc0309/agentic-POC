@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import { AgentLoop, type TurnMessage } from "@ai-agent/core";
 import { NineRouterProvider } from "@ai-agent/providers";
 
+import { JsonFileTrace } from "./json-trace.js";
 import { readFileTool, writeFileTool } from "./tools.js";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -32,6 +33,7 @@ const sampleRepo = resolve(repoRoot, "fixtures/sample-repo");
 const model = process.env.MODEL ?? "ag/claude-sonnet-4-6";
 const baseUrl = process.env.NINE_ROUTER_BASE_URL;
 const apiKey = process.env.NINE_ROUTER_KEY ?? process.env.ANTHROPIC_AUTH_TOKEN;
+const tracePath = process.env.TRACE_FILE;
 
 const SYSTEM = [
   "You are a coding agent working inside a small sandbox repository.",
@@ -54,6 +56,21 @@ async function main(): Promise<void> {
 
   await ensureSandbox();
 
+  // Off by default: a trace holds every message including full file contents, so
+  // it is opt-in via TRACE_FILE to keep normal runs cheap and to avoid writing a
+  // file nobody asked for.
+  const trace =
+    tracePath === undefined
+      ? undefined
+      : new JsonFileTrace(tracePath, {
+          app: "ai-agent",
+          phase: 1,
+          model,
+          baseUrl,
+          sandboxDir,
+          prompt: oneShot === "" ? "(repl)" : oneShot,
+        });
+
   const provider = new NineRouterProvider({ baseUrl, apiKey });
   const loop = new AgentLoop({
     provider,
@@ -61,6 +78,7 @@ async function main(): Promise<void> {
     model,
     system: SYSTEM,
     maxTokens: 2048,
+    ...(trace === undefined ? {} : { trace }),
     onEvent: (event) => {
       if (event.type === "text_delta") process.stdout.write(event.text);
       else if (event.type === "thinking_delta" && process.env.SHOW_THINKING === "1") {
@@ -76,7 +94,14 @@ async function main(): Promise<void> {
   });
 
   if (oneShot !== "") {
-    await runTurn(loop, oneShot);
+    try {
+      await runTurn(loop, oneShot);
+    } finally {
+      // Written even when the turn throws: a failed run is exactly when the trace
+      // matters most.
+      await trace?.write({ mode: "one-shot" });
+      if (trace !== undefined) process.stderr.write(`trace written: ${trace.path}\n`);
+    }
     return;
   }
 
@@ -103,6 +128,8 @@ async function main(): Promise<void> {
     process.stdout.write("\n");
   } finally {
     rl.close();
+    await trace?.write({ mode: "repl", messageCount: history.length });
+    if (trace !== undefined) process.stderr.write(`trace written: ${trace.path}\n`);
   }
 }
 

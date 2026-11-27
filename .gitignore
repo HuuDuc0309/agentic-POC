@@ -15,6 +15,10 @@ sandbox/
 # Session transcripts contain conversation content
 sessions/
 
+# Traces contain full conversation and file contents — never commit
+trace*.json
+*.trace.json
+
 # OS noise
 .DS_Store
 Thumbs.db

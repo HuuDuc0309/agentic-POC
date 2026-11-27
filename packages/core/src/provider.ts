@@ -11,6 +11,7 @@
 
 import type { TurnMessage } from "./messages.js";
 import type { ToolSpec } from "./tools.js";
+import type { TraceSink } from "./trace.js";
 
 export interface TurnRequest {
   model: string;
@@ -21,6 +22,12 @@ export interface TurnRequest {
   temperature?: number;
   /** Propagated to fetch; aborting cancels the in-flight request. */
   signal?: AbortSignal;
+  /**
+   * Optional sink for wire-level records: the exact URL, headers and body sent,
+   * the status line, and every raw SSE frame received. Separate from the loop's
+   * records so the two can be told apart in one trace file.
+   */
+  trace?: TraceSink;
 }
 
 /**

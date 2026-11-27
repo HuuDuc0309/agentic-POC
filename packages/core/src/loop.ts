@@ -21,6 +21,7 @@
 import type { ContentBlock, ToolResultBlock, ToolUseBlock, TurnMessage } from "./messages.js";
 import type { ModelProvider, TurnEvent, TurnRequest } from "./provider.js";
 import type { Tool, ToolContext } from "./tools.js";
+import type { TraceSink } from "./trace.js";
 
 export interface LoopOptions {
   provider: ModelProvider;
@@ -39,6 +40,11 @@ export interface LoopOptions {
   onToolStart?: (call: ToolUseBlock) => void;
   /** Called after a tool returns, success or failure. */
   onToolEnd?: (call: ToolUseBlock, result: ToolResultBlock) => void;
+  /**
+   * Optional sink for a full execution trace: every request, every frame, every
+   * event, every tool call. The loop does not care where it goes.
+   */
+  trace?: TraceSink;
 }
 
 export interface LoopResult {
@@ -163,16 +169,37 @@ export class AgentLoop {
     let usage: LoopResult["usage"] = null;
     let turns = 0;
 
+    this.trace("run.start", {
+      model,
+      cwd,
+      maxTokens,
+      maxTurns,
+      historyLength: history.length,
+      tools: toolSpecs.map((spec) => spec.name),
+      system,
+      userText,
+    });
+
     while (turns < maxTurns) {
       turns += 1;
       const request: TurnRequest = { model, system, messages, tools: toolSpecs, maxTokens };
       if (this.options.temperature !== undefined) request.temperature = this.options.temperature;
       if (this.options.signal !== undefined) request.signal = this.options.signal;
+      if (this.options.trace !== undefined) request.trace = this.options.trace;
+
+      // The full outgoing payload, before any provider sees it. This is the
+      // single most useful record in the file: it is exactly what the model got.
+      // `trace` is stripped first: structuredClone cannot clone a function, and a
+      // sink is not part of what goes on the wire anyway.
+      const { trace: _sink, ...wireRequest } = request;
+      this.trace("request", { turn: turns, request: structuredClone(wireRequest) });
 
       const draft = newDraft();
       let stopReason = "other";
 
       for await (const event of provider.streamTurn(request)) {
+        // Per-event record. Noisy on purpose: the point is to see the stream.
+        this.trace("event", { turn: turns, event });
         if (event.type === "usage") {
           usage = {
             inputTokens: event.inputTokens,
@@ -187,24 +214,38 @@ export class AgentLoop {
       finalizeToolInputs(draft);
       const assistant: TurnMessage = { role: "assistant", content: draft.blocks };
       messages.push(assistant);
+      this.trace("assistant", { turn: turns, stopReason, content: assistant.content });
 
       const toolCalls = draft.blocks.filter((b): b is ToolUseBlock => b.type === "tool_use");
       if (stopReason !== "tool_use" || toolCalls.length === 0) {
+        this.trace("run.end", {
+          turns,
+          stopReason,
+          usage,
+          text: textOfLast(messages),
+          messageCount: messages.length,
+        });
         return { messages, text: textOfLast(messages), stopReason, turns, usage };
       }
 
       const results: ToolResultBlock[] = [];
       for (const call of toolCalls) {
-        results.push(await this.runTool(call, cwd));
+        results.push(await this.runTool(call, cwd, turns));
       }
       messages.push({ role: "user", content: results });
     }
 
+    this.trace("run.limit", { turns, maxTurns });
     throw new LoopLimitError(maxTurns);
   }
 
-  private async runTool(call: ToolUseBlock, cwd: string): Promise<ToolResultBlock> {
+  private trace(kind: string, data: Record<string, unknown>): void {
+    this.options.trace?.record(kind, data);
+  }
+
+  private async runTool(call: ToolUseBlock, cwd: string, turn: number): Promise<ToolResultBlock> {
     this.options.onToolStart?.(call);
+    this.trace("tool.start", { turn, name: call.name, id: call.id, input: call.input });
 
     let block: ToolResultBlock;
     const tool = this.toolsByName.get(call.name);
@@ -242,6 +283,13 @@ export class AgentLoop {
       }
     }
 
+    this.trace("tool.end", {
+      turn,
+      name: call.name,
+      id: call.id,
+      content: block.content,
+      isError: block.is_error === true,
+    });
     this.options.onToolEnd?.(call, block);
     return block;
   }
