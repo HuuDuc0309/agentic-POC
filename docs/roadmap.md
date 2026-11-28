@@ -34,6 +34,10 @@ cut from Phase 9/10/11 — they sit behind Phase 8, so losing them breaks nothin
     │ packages/context    │     │ 1 prompt, stdio+http│
     │ history + compaction│     └────────────────────┘
     └─────────────────────┘
+
+    packages/tools  ── 6 built-in tools (read/list/search/edit/write/shell)
+                       registered like MCP tools will be, so `core` stays
+                       free of filesystem knowledge
 ```
 
 `core` never imports `providers`. That is the whole boundary: the loop knows
@@ -46,7 +50,7 @@ cut from Phase 9/10/11 — they sit behind Phase 8, so losing them breaks nothin
 | 0 | Scaffold | 2 | ✅ `pnpm test` green, 6 packages resolve, seed repo in `sandbox/` |
 | 1 | Raw SSE loop | 3.5 | ✅ `pnpm agent "..."` answers by calling 2 hardcoded tools |
 | 2 | Provider layer | 3 | ✅ Offline tests; `high` streams and completes |
-| 3 | Tool registry + 6 tools | 3.5 | Agent fixes the seeded bug in `sandbox/` |
+| 3 | Tool registry + 6 tools | 3.5 | ✅ Agent fixed the seeded bug in `sandbox/` (3/3 tests), trace shows 5 tool calls |
 | 4 | Context + compaction | 2.5 | 30-turn conversation, `/trace` shows the compaction |
 | 5 | Permissions + hooks | 2.5 | `shell_exec` blocked until approved |
 | 6 | Session + trace + evals | 2.5 | `--resume` continues; `pnpm eval` runs 5 tasks |
@@ -88,6 +92,17 @@ cut from Phase 9/10/11 — they sit behind Phase 8, so losing them breaks nothin
 - **The combo emits parallel tool calls.** Measured: text at index 0, two
   `tool_use` blocks at indices 1 and 2 in a single turn, each with its own
   arguments. `SSE_PARALLEL_TOOL_USE` keeps the capture.
+- **Tool results have a 16 000-char budget, and the model is told when it is hit.**
+  Enforced in `AgentLoop` (`maxToolOutputChars`), not per tool, so MCP tools added
+  in Phase 7 inherit it. *(Phase 3 measured: the largest real tool result was 478
+  chars — the budget has never fired on a real run, only in tests.)*
+- **Tools run sequentially, on purpose.** Two parallel edits to one file corrupt
+  it, and Phase 5 needs a per-tool permission prompt. `tool.end.durationMs` is
+  recorded so a later phase can decide with data: on `high`, a 5-call turn spent
+  164 ms in `shell_exec` and 2–10 ms in each file tool.
+- **`shell_exec` uses an allowlist, and `npm run <script>` is a known hole.**
+  The prefix is allowed, the script body is whatever `package.json` says. Fine
+  for our own fixture; Phase 5's permission layer must close it.
 - The remote gateway at `160.187.229.104:20128` is plain HTTP, bind `0.0.0.0`.
   Fine for learning; never put a real key in git.
 - **`corepack enable` needs admin on this machine.** `C:\Program Files\nodejs` is

@@ -20,11 +20,11 @@ import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 
-import { AgentLoop, type TurnMessage, type TurnMode } from "@ai-agent/core";
+import { AgentLoop, ToolRegistry, type TurnMessage, type TurnMode } from "@ai-agent/core";
 import { NineRouterProvider } from "@ai-agent/providers";
+import { builtinTools } from "@ai-agent/tools";
 
 import { JsonFileTrace } from "./json-trace.js";
-import { readFileTool, writeFileTool } from "./tools.js";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const sandboxDir = resolve(repoRoot, "sandbox");
@@ -66,10 +66,29 @@ const traceFile = tracePath === undefined ? undefined : resolve(repoRoot, traceP
 
 const SYSTEM = [
   "You are a coding agent working inside a small sandbox repository.",
-  "Use read_file to inspect a file before editing it. Use write_file to save changes.",
-  "Paths are relative to the sandbox root. Never invent file contents.",
-  "When the task is done, reply with a short summary and stop calling tools.",
+  "Work in this order: list_files or search_files to find the code, read_file to inspect it,",
+  "edit_file to change it, then shell_exec `node --test` to prove the change works.",
+  "Prefer edit_file over write_file for existing files: write_file needs the whole new content",
+  "and silently drops anything you leave out. Paths are relative to the sandbox root.",
+  "Never invent file contents. When the tests pass, reply with a short summary and stop calling tools.",
 ].join("\n");
+
+/**
+ * Everything the agent may do, minus anything the caller excluded via `TOOL_EXCLUDE`.
+ * The registry is built once so the model sees one list for the whole session and a
+ * duplicate or a bad name fails at startup rather than mid-run.
+ */
+function agentTools(): ToolRegistry {
+  const all = builtinTools();
+  const excluded = new Set(
+    (process.env.TOOL_EXCLUDE ?? "")
+      .split(",")
+      .map((name) => name.trim())
+      .filter((name) => name !== ""),
+  );
+  const kept = excluded.size === 0 ? all : all.filter((tool) => !excluded.has(tool.name));
+  return new ToolRegistry(kept);
+}
 
 const isTestMode = process.env.AI_AGENT_TEST === "1";
 
@@ -103,7 +122,7 @@ async function main(): Promise<void> {
           traceFile,
           {
             app: "ai-agent",
-            phase: 2,
+            phase: 3,
             model,
             baseUrl,
             sandboxDir,
@@ -127,6 +146,12 @@ async function main(): Promise<void> {
     if (process.env.TRACE_RAW === "1") process.stderr.write("trace: raw records included\n");
   }
 
+  const registry = agentTools();
+  // Say what the agent can do, every run, on stderr. Phase 3's whole claim is
+  // "the toolset is a registry, not an array scattered across call sites" — that
+  // claim is only checkable if the list is visible. stderr keeps it out of a
+  // piped transcript; TOOL_EXCLUDE makes the difference immediately obvious.
+  process.stderr.write(`tools: ${registry.size} (${registry.names().join(", ")})\n`);
   const provider = new NineRouterProvider({
     baseUrl,
     apiKey,
@@ -135,7 +160,7 @@ async function main(): Promise<void> {
   });
   const loop = new AgentLoop({
     provider,
-    tools: [readFileTool(), writeFileTool()],
+    tools: registry,
     model,
     system: SYSTEM,
     maxTokens: 2048,
@@ -298,8 +323,21 @@ function reportFailure(error: unknown): void {
 
 function describeInput(input: unknown): string {
   if (typeof input !== "object" || input === null) return "";
-  const path = (input as Record<string, unknown>).path;
-  return typeof path === "string" ? path : JSON.stringify(input).slice(0, 80);
+  const record = input as Record<string, unknown>;
+  // Name the argument that identifies the call: a path for the file tools, the
+  // command for shell_exec. Printing the whole JSON would flood the transcript
+  // with a write_file body.
+  for (const key of ["path", "command", "pattern"]) {
+    const value = record[key];
+    if (typeof value === "string") {
+      const rest = Object.keys(record)
+        .filter((name) => name !== key)
+        .map((name) => `${name}=${JSON.stringify(record[name])}`)
+        .join(" ");
+      return `${value}${rest === "" ? "" : ` ${rest}`.slice(0, 80)}`;
+    }
+  }
+  return JSON.stringify(input).slice(0, 80);
 }
 
 function firstLine(text: string): string {

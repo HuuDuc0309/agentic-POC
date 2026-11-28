@@ -10,6 +10,7 @@ import type {
   TurnRequest,
 } from "./index.js";
 import { AgentLoop, LoopLimitError } from "./loop.js";
+import { ToolRegistry } from "./registry.js";
 
 /**
  * The fake provider lives *inside this test file*, not in `@ai-agent/providers`.
@@ -306,6 +307,114 @@ describe("AgentLoop", () => {
 
     expect(events).toEqual(["tool_use_start", "stop", "stop"]);
     expect(toolLog).toEqual(["start:echo", "end:echo"]);
+  });
+});
+
+describe("toolset and output budget", () => {
+  test("a registry can be passed directly and its specs reach the model", async () => {
+    const registry = new ToolRegistry([echoTool()]);
+    const provider = new ScriptedProvider([
+      [
+        { type: "text_delta", text: "ok" },
+        { type: "stop", reason: "end_turn" },
+      ],
+    ]);
+    await new AgentLoop({
+      provider,
+      tools: registry,
+      model: "m",
+      system: "s",
+      maxTokens: 10,
+    }).run([], "go", "/tmp");
+
+    expect(provider.requests[0]?.tools.map((spec) => spec.name)).toEqual(["echo"]);
+  });
+
+  test("a duplicate tool name fails at construction, not mid-run", () => {
+    expect(() => makeLoop(new ScriptedProvider([]), [echoTool(), echoTool()])).toThrow(
+      /duplicate tool name/,
+    );
+  });
+
+  test("tool output longer than the budget is truncated, with a notice", async () => {
+    const longTool: Tool = {
+      ...echoTool(),
+      execute: () => Promise.resolve({ content: "x".repeat(100) }),
+    };
+    const provider = new ScriptedProvider([
+      [
+        { type: "tool_use_start", index: 0, id: "t", name: "echo" },
+        { type: "stop", reason: "tool_use" },
+      ],
+      [{ type: "stop", reason: "end_turn" }],
+    ]);
+    const loop = new AgentLoop({
+      provider,
+      tools: [longTool],
+      model: "m",
+      system: "s",
+      maxTokens: 10,
+      maxToolOutputChars: 40,
+    });
+    await loop.run([], "go", "/tmp");
+
+    const block = (lastToolResults(provider) as Array<{ content: string }>)[0];
+    expect(block?.content.startsWith("x".repeat(40))).toBe(true);
+    expect(block?.content).toMatch(/truncated 60 of 100 chars/);
+  });
+
+  test("output within the budget is untouched", async () => {
+    const provider = new ScriptedProvider([
+      [
+        { type: "tool_use_start", index: 0, id: "t", name: "echo" },
+        { type: "stop", reason: "tool_use" },
+      ],
+      [{ type: "stop", reason: "end_turn" }],
+    ]);
+    const loop = new AgentLoop({
+      provider,
+      tools: [echoTool()],
+      model: "m",
+      system: "s",
+      maxTokens: 10,
+      maxToolOutputChars: 40,
+    });
+    await loop.run([], "go", "/tmp");
+    const block = (lastToolResults(provider) as Array<{ content: string }>)[0];
+    expect(block?.content).toBe("{}");
+  });
+
+  test("the tool's duration is in the trace", async () => {
+    const records: Array<{ kind: string; data: Record<string, unknown> }> = [];
+    // A minimal provider: the sink is a function and `structuredClone` cannot
+    // clone it, so this test does not need ScriptedProvider's request recording.
+    let call = 0;
+    const provider: ModelProvider = {
+      id: "two-turns",
+      async *streamTurn() {
+        call += 1;
+        const events: TurnEvent[] =
+          call === 1
+            ? [
+                { type: "tool_use_start", index: 0, id: "t", name: "echo" },
+                { type: "stop", reason: "tool_use" },
+              ]
+            : [{ type: "stop", reason: "end_turn" }];
+        for (const event of events) yield event;
+      },
+      countTokens: () => Promise.resolve(0),
+    };
+    const loop = new AgentLoop({
+      provider,
+      tools: [echoTool()],
+      model: "m",
+      system: "s",
+      maxTokens: 10,
+      trace: { record: (kind, data) => records.push({ kind, data }) },
+    });
+    await loop.run([], "go", "/tmp");
+    const end = records.find((record) => record.kind === "tool.end");
+    expect(typeof end?.data.durationMs).toBe("number");
   });
 });
 

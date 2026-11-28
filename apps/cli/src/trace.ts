@@ -20,7 +20,7 @@ import type { TurnEvent } from "@ai-agent/core";
 import { AgentLoop } from "@ai-agent/core";
 import { NineRouterProvider, SseDecoder } from "@ai-agent/providers";
 
-import { readFileTool, writeFileTool } from "./tools.js";
+import { builtinTools } from "@ai-agent/tools";
 
 const prompt = process.argv[2] ?? "Say exactly: pong";
 const mode = process.argv[3] ?? "both";
@@ -108,7 +108,7 @@ async function showEvents(): Promise<void> {
   const log: TurnEvent[] = [];
   const loop = new AgentLoop({
     provider,
-    tools: [readFileTool(), writeFileTool()],
+    tools: builtinTools(),
     model,
     system: "You are a coding agent working in a sandbox.",
     maxTokens: 512,

@@ -273,6 +273,10 @@ export function groupTurns(records: TraceRecord[]): {
           target.result = {
             content: String(data.content ?? ""),
             isError: data.isError === true,
+            // How long the tool took. Phase 3 runs tools one at a time on purpose;
+            // this number is the evidence a later phase would use to decide
+            // whether concurrency is worth the risk.
+            ...(typeof data.durationMs === "number" ? { durationMs: data.durationMs } : {}),
           };
         }
         break;

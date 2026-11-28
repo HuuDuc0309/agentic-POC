@@ -38,6 +38,9 @@ importers:
       '@ai-agent/providers':
         specifier: workspace:*
         version: link:../../packages/providers
+      '@ai-agent/tools':
+        specifier: workspace:*
+        version: link:../../packages/tools
 
   packages/context:
     dependencies:
@@ -62,6 +65,15 @@ importers:
       '@ai-agent/core':
         specifier: workspace:*
         version: link:../core
+
+  packages/tools:
+    dependencies:
+      '@ai-agent/core':
+        specifier: workspace:*
+        version: link:../core
+      zod:
+        specifier: ^3.25.76
+        version: 3.25.76
 
   servers/fs-mcp:
     dependencies:

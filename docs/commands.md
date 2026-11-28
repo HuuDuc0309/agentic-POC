@@ -21,9 +21,9 @@ tsx vẫn chạy.
 ## 2. Kiểm tra sức khoẻ (không cần mạng, không cần key)
 
 ```powershell
-corepack pnpm test          # 123 test xanh
+corepack pnpm test          # 190 test xanh
 corepack pnpm typecheck     # không in gì = OK
-corepack pnpm lint          # "Checked 66 files ... No fixes applied"
+corepack pnpm lint          # "Checked 87 files ... No fixes applied"
 ```
 
 Chạy một file test cụ thể:
@@ -32,6 +32,7 @@ Chạy một file test cụ thể:
 npx vitest run packages/providers/src/sse.test.ts
 npx vitest run packages/core/src/loop.test.ts
 npx vitest run packages/providers/src/nineRouter.test.ts   # retry + cả hai shape
+npx vitest run packages/tools/src/tools/edit-file.test.ts  # tool quan trọng nhất
 npx vitest run -t "trailing CR"                    # theo tên test
 ```
 
@@ -89,6 +90,40 @@ Copy-Item .env.example .env
 notepad .env      # điền NINE_ROUTER_KEY
 ```
 
+### 4b. Agent có 6 tool (Phase 3)
+
+| Tool | Làm gì | Ghi chú |
+|---|---|---|
+| `list_files` | liệt kê thư mục (đệ quy tuỳ chọn) | tự bỏ qua `node_modules`, `.git`, `dist`… |
+| `read_file` | đọc file, có số dòng, đọc theo khoảng dòng | output là `   1 \| text` |
+| `search_files` | tìm chuỗi / regex trong cây thư mục | trả `path:line: text` |
+| `edit_file` | thay **đúng một chuỗi** đã có trong file | mơ hồ là lỗi, không đoán |
+| `write_file` | ghi cả file mới | ưu tiên `edit_file` với file đã có |
+| `shell_exec` | chạy lệnh trong allowlist | `node --test`, `git status`, `ls`… |
+
+Xem agent đang có tool nào — mỗi lần chạy in một dòng ra stderr:
+
+```
+tools: 6 (read_file, list_files, search_files, edit_file, write_file, shell_exec)
+```
+
+Bỏ bớt tool để thấy agent mất khả năng gì (demo của Phase 3, không phải tính năng
+của registry):
+
+```powershell
+$env:TOOL_EXCLUDE="shell_exec"
+corepack pnpm agent "Fix the bug in src/math.ts"
+# sửa được file nhưng KHÔNG chứng minh được test pass
+Remove-Item Env:\TOOL_EXCLUDE
+```
+
+> Cơ chế thật để thu hẹp toolset là `registry.subset(names)` trong
+> `packages/core/src/registry.ts` — dành cho Phase 5 (permission) và Phase 11
+> (subagent). `TOOL_EXCLUDE` chỉ lọc trước khi dựng registry.
+
+Kiểm tra tool chạy nhanh/chậm thế nào: `tool.end.durationMs` trong trace (Phase 3
+thêm vào). Trên `high`, một lượt 5 tool có `shell_exec` 164ms, các tool file 2–10ms.
+
 ---
 
 ## 5. REPL (nhiều lượt, giữ history)
@@ -145,6 +180,10 @@ Kiểm tra trace đang bật hay tắt — dòng đầu của mỗi lần chạy
 trace: off (set TRACE_FILE=trace.json in .env to enable)
 trace: on -> E:\agentic-POC\trace.json
 ```
+
+**Phase 3:** `turns[].tools[].result.durationMs` = tool đó chạy mất bao lâu.
+Cùng với `request` của lượt, nó là dữ liệu để Phase 4/5 quyết định có nên chạy
+tool song song không.
 
 Chi tiết đầy đủ: `docs/phase1-trace-json.md`.
 
@@ -217,7 +256,7 @@ git status --short --ignored | Select-String sandbox   # thấy nó
 
 ```powershell
 git log --oneline
-git tag -l                    # phase-1, phase-2 (phase-0 không có tag)
+git tag -l                    # phase-1, phase-2, phase-3 (phase-0 không có tag)
 git status --short
 ```
 

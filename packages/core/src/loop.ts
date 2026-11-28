@@ -21,6 +21,7 @@
 import { applyEvent, type Draft, finalizeToolInputs, newDraft } from "./events.js";
 import type { ToolResultBlock, ToolUseBlock, TurnMessage } from "./messages.js";
 import type { ModelProvider, TurnEvent, TurnRequest } from "./provider.js";
+import { ToolRegistry } from "./registry.js";
 import type { RetryInfo } from "./retry.js";
 import type { Tool, ToolContext } from "./tools.js";
 import type { TraceSink } from "./trace.js";
@@ -37,12 +38,27 @@ export type TurnMode = "stream" | "complete";
 
 export interface LoopOptions {
   provider: ModelProvider;
-  tools: Tool[];
+  /**
+   * What the agent can do. An array is accepted for tests and one-off loops; it
+   * is wrapped in a registry, which is what enforces unique names and makes the
+   * published `ToolSpec[]` a single projection instead of a per-call map.
+   */
+  tools: Tool[] | ToolRegistry;
   model: string;
   system: string;
   maxTokens: number;
   /** Hard ceiling on provider calls per turn. Defaults to 20. */
   maxTurns?: number;
+  /**
+   * Ceiling on one tool's output, in characters, applied by the loop to every
+   * tool including ones from MCP. Defaults to 16_000 (~4k tokens).
+   *
+   * This is a context budget, so it belongs to the loop: a tool cannot know how
+   * much room is left in the conversation, and a `read_file` of a 5k-line file
+   * can consume the whole window in one call. Truncation says so in the text —
+   * a silently shortened file is a wrong answer the model cannot detect.
+   */
+  maxToolOutputChars?: number;
   temperature?: number;
   /** `stream` unless the caller asks for the batch path. */
   turnMode?: TurnMode;
@@ -110,11 +126,12 @@ function applyEventTo(draft: AssistantDraft, event: TurnEvent): void {
 
 export class AgentLoop {
   private readonly options: LoopOptions;
-  private readonly toolsByName: Map<string, Tool>;
+  private readonly tools: ToolRegistry;
 
   constructor(options: LoopOptions) {
     this.options = options;
-    this.toolsByName = new Map(options.tools.map((tool) => [tool.name, tool]));
+    this.tools =
+      options.tools instanceof ToolRegistry ? options.tools : new ToolRegistry(options.tools);
   }
 
   /**
@@ -124,14 +141,10 @@ export class AgentLoop {
    * failed turn does not corrupt the session.
    */
   async run(history: TurnMessage[], userText: string, cwd: string): Promise<LoopResult> {
-    const { tools, model, system, maxTokens } = this.options;
+    const { model, system, maxTokens } = this.options;
     const maxTurns = this.options.maxTurns ?? 20;
     const messages: TurnMessage[] = [...history, { role: "user", content: userText }];
-    const toolSpecs = tools.map(({ name, description, inputSchema }) => ({
-      name,
-      description,
-      inputSchema,
-    }));
+    const toolSpecs = this.tools.specs();
 
     let usage: LoopResult["usage"] = null;
     let turns = 0;
@@ -260,17 +273,18 @@ export class AgentLoop {
 
   private async runTool(call: ToolUseBlock, cwd: string, turn: number): Promise<ToolResultBlock> {
     this.options.onToolStart?.(call);
+    const startedAt = Date.now();
     this.trace("tool.start", { turn, name: call.name, id: call.id, input: call.input });
 
     let block: ToolResultBlock;
-    const tool = this.toolsByName.get(call.name);
+    const tool = this.tools.get(call.name);
     if (tool === undefined) {
       // The model asked for a tool that does not exist. Telling it is better than
       // throwing: it usually retries with a real tool name.
       block = {
         type: "tool_result",
         tool_use_id: call.id,
-        content: `Unknown tool "${call.name}". Available: ${[...this.toolsByName.keys()].join(", ")}`,
+        content: `Unknown tool "${call.name}". Available: ${this.tools.names().join(", ")}`,
         is_error: true,
       };
     } else {
@@ -280,10 +294,11 @@ export class AgentLoop {
       const context: ToolContext = { cwd, signal: controller.signal };
       try {
         const result = await tool.execute(call.input, context);
+        const content = this.fitOutput(result.content);
         block = {
           type: "tool_result",
           tool_use_id: call.id,
-          content: result.content,
+          content,
           ...(result.isError === true ? { is_error: true } : {}),
         };
       } catch (error) {
@@ -304,9 +319,32 @@ export class AgentLoop {
       id: call.id,
       content: block.content,
       isError: block.is_error === true,
+      // Measured, not estimated: Phase 3 records how long each tool actually took
+      // so a later decision to run tools concurrently has data behind it.
+      durationMs: Date.now() - startedAt,
     });
     this.options.onToolEnd?.(call, block);
     return block;
+  }
+
+  /**
+   * Keep one tool's output inside the context budget.
+   *
+   * The head is kept and the notice says how much was dropped. Truncating
+   * silently would hand the model a file that looks complete but is not — the
+   * worst failure mode, because the model then "fixes" code it never saw. The
+   * head is a defensible default: for a search, the first hits are the relevant
+   * ones; for a file, it at least starts at the beginning.
+   */
+  private fitOutput(content: string): string {
+    const limit = this.options.maxToolOutputChars ?? 16_000;
+    if (content.length <= limit) return content;
+    const kept = content.slice(0, limit);
+    const dropped = content.length - limit;
+    return (
+      `${kept}\n… [truncated ${dropped} of ${content.length} chars. ` +
+      "Read a narrower range or search for the part you need.]"
+    );
   }
 }
 

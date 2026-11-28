@@ -13,6 +13,7 @@
     "@ai-agent/context": "workspace:*",
     "@ai-agent/core": "workspace:*",
     "@ai-agent/mcp": "workspace:*",
-    "@ai-agent/providers": "workspace:*"
+    "@ai-agent/providers": "workspace:*",
+    "@ai-agent/tools": "workspace:*"
   }
 }
