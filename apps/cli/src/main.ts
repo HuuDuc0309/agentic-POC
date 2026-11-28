@@ -20,7 +20,7 @@ import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 
-import { AgentLoop, type TurnMessage } from "@ai-agent/core";
+import { AgentLoop, type TurnMessage, type TurnMode } from "@ai-agent/core";
 import { NineRouterProvider } from "@ai-agent/providers";
 
 import { JsonFileTrace } from "./json-trace.js";
@@ -34,6 +34,26 @@ const model = process.env.MODEL ?? "ag/claude-sonnet-4-6";
 const baseUrl = process.env.NINE_ROUTER_BASE_URL;
 const apiKey = process.env.NINE_ROUTER_KEY ?? process.env.ANTHROPIC_AUTH_TOKEN;
 const tracePath = process.env.TRACE_FILE;
+/**
+ * Which wire path to use. `stream` (default) prints as the model thinks;
+ * `complete` asks for the whole turn at once, which is how the OpenAI-shaped
+ * non-streaming reply gets exercised. Set TURN_MODE=complete, or pass
+ * `--complete`.
+ */
+const turnMode: TurnMode = process.argv.includes("--complete")
+  ? "complete"
+  : process.env.TURN_MODE === "complete"
+    ? "complete"
+    : "stream";
+/**
+ * Seconds to wait between attempts when the gateway rate-limits. The gateway
+ * sends `retry-after` and a body saying "(reset after 1m 44s)"; the provider
+ * honours the shorter of that and this ceiling. Set RETRY_MAX_WAIT_S=0 to fail
+ * fast instead of waiting.
+ */
+const retryMaxWaitMs = readSeconds(process.env.RETRY_MAX_WAIT_S, 300_000);
+/** Total attempts, so a long quota wait is bounded. */
+const retryAttempts = Number(process.env.RETRY_ATTEMPTS ?? 4);
 /**
  * Trace paths resolve against the repo root, not the shell's cwd.
  *
@@ -55,7 +75,12 @@ const isTestMode = process.env.AI_AGENT_TEST === "1";
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  const oneShot = args.join(" ").trim();
+  // Flags are not part of the prompt. `args.join(" ")` used to send `--complete`
+  // to the model as if the user had typed it.
+  const oneShot = args
+    .filter((arg) => !arg.startsWith("--"))
+    .join(" ")
+    .trim();
 
   if (baseUrl === undefined || apiKey === undefined) {
     console.error("Missing NINE_ROUTER_BASE_URL / NINE_ROUTER_KEY. Copy .env.example to .env.");
@@ -78,10 +103,15 @@ async function main(): Promise<void> {
           traceFile,
           {
             app: "ai-agent",
-            phase: 1,
+            phase: 2,
             model,
             baseUrl,
             sandboxDir,
+            // Which wire path this run will use. `complete` is otherwise only
+            // visible in the per-turn records, which are off by default.
+            turnMode,
+            retryAttempts,
+            retryMaxWaitMs,
             prompt: oneShot === "" ? "(repl)" : oneShot,
           },
           // Every SSE frame and event, kept only on request. The grouped `turns`
@@ -97,19 +127,39 @@ async function main(): Promise<void> {
     if (process.env.TRACE_RAW === "1") process.stderr.write("trace: raw records included\n");
   }
 
-  const provider = new NineRouterProvider({ baseUrl, apiKey });
+  const provider = new NineRouterProvider({
+    baseUrl,
+    apiKey,
+    retryAttempts,
+    retryMaxDelayMs: retryMaxWaitMs,
+  });
   const loop = new AgentLoop({
     provider,
     tools: [readFileTool(), writeFileTool()],
     model,
     system: SYSTEM,
     maxTokens: 2048,
+    turnMode,
     ...(trace === undefined ? {} : { trace }),
     onEvent: (event) => {
       if (event.type === "text_delta") process.stdout.write(event.text);
       else if (event.type === "thinking_delta" && process.env.SHOW_THINKING === "1") {
         process.stdout.write(`\x1b[2m${event.thinking}\x1b[0m`);
       }
+    },
+    onRetry: (info) => {
+      // A silent multi-minute wait looks like a hang. Say what is happening —
+      // including when we are waiting *less* than the server asked, because that
+      // is the RETRY_MAX_WAIT_S ceiling and the reason the next try may 429 again.
+      const seconds = formatSeconds(info.delayMs);
+      const asked =
+        info.retryAfterMs !== undefined && info.retryAfterMs > info.delayMs
+          ? ` (server asked for ${formatSeconds(info.retryAfterMs)})`
+          : "";
+      process.stderr.write(
+        `\n\x1b[33mrate limited\x1b[0m — ${describeRetryCause(info.error)}, ` +
+          `retrying in ${seconds}${asked} (attempt ${info.attempt + 1}/${info.maxAttempts})\n`,
+      );
     },
     onToolStart: (call) =>
       process.stdout.write(`\n\x1b[36m→ ${call.name}\x1b[0m ${describeInput(call.input)}\n`),
@@ -122,6 +172,8 @@ async function main(): Promise<void> {
   if (oneShot !== "") {
     try {
       await runTurn(loop, oneShot);
+    } catch (error) {
+      reportFailure(error);
     } finally {
       // Written even when the turn throws: a failed run is exactly when the trace
       // matters most.
@@ -146,8 +198,14 @@ async function main(): Promise<void> {
     for await (const line of rl) {
       if (line.trim() === "/exit" || line.trim() === "/quit") break;
       if (line.trim() !== "") {
-        const result = await runTurn(loop, line, history);
-        history = result.messages;
+        try {
+          const result = await runTurn(loop, line, history);
+          history = result.messages;
+        } catch (error) {
+          // A failed turn must not end the session. `run` copies its history, so
+          // the conversation is still exactly what it was before this line.
+          reportFailure(error);
+        }
       }
       process.stdout.write("\n> ");
     }
@@ -170,16 +228,72 @@ async function runTurn(
     usage === null
       ? ""
       : `\n[${usage.inputTokens} in / ${usage.outputTokens} out${usage.estimated ? " (estimated)" : ""}]`;
-  process.stdout.write(`\n${usageLine}\n`);
+  // A combo model is not the model in the request. Show who answered — the
+  // number above is that upstream's, and attributing it to `high` would be a lie.
+  const answered = result.model === null ? "" : ` via ${result.model}`;
+  process.stdout.write(`\n${usageLine}${answered ? `\n${answered.trim()}` : ""}\n`);
   return result;
+}
+
+function readSeconds(value: string | undefined, fallbackMs: number): number {
+  if (value === undefined || value.trim() === "") return fallbackMs;
+  const seconds = Number(value);
+  return Number.isFinite(seconds) && seconds >= 0 ? Math.round(seconds * 1000) : fallbackMs;
+}
+
+/** `1m 35s` reads better than `95s` when the gateway resets on a minute scale. */
+function formatSeconds(ms: number): string {
+  const total = Math.round(ms / 1000);
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return `${minutes}m ${seconds.toString().padStart(2, "0")}s`;
+}
+
+/** One short line for the retry notice. Full detail stays in the trace. */
+function describeRetryCause(error: unknown): string {
+  if (error instanceof Error) {
+    const status = /9router (\d{3})/.exec(error.message)?.[1];
+    if (status !== undefined) return `HTTP ${status}`;
+    return error.message.slice(0, 80);
+  }
+  return String(error).slice(0, 80);
 }
 
 /** Recreate `sandbox/` from the fixture on first run, like `pnpm sandbox:reset`. */
 async function ensureSandbox(): Promise<void> {
   if (isTestMode) return;
-  await rm(sandboxDir, { recursive: true, force: true });
+  try {
+    await rm(sandboxDir, { recursive: true, force: true });
+  } catch (error) {
+    // Windows holds a directory open while a shell is `cd`'d into it. Saying what
+    // to do beats an EBUSY stack trace out of a tool that otherwise works.
+    if (error instanceof Error && "code" in error && error.code === "EBUSY") {
+      throw new Error(
+        `cannot reset ${sandboxDir}: it is in use (a shell may be cd'd into it). ` +
+          "Leave that directory and try again.",
+      );
+    }
+    throw error;
+  }
   await mkdir(sandboxDir, { recursive: true });
   await cp(sampleRepo, sandboxDir, { recursive: true });
+}
+
+/**
+ * A failed run gets one line and a hint, not a stack. The full detail — every
+ * attempt, every body — is already in the trace file when tracing is on.
+ */
+function reportFailure(error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error);
+  process.stderr.write(`\n\x1b[31mrun failed\x1b[0m — ${firstLine(message)}\n`);
+  if (error instanceof Error && error.name === "RetryExhaustedError") {
+    process.stderr.write(
+      "the gateway kept refusing after every attempt; raise RETRY_MAX_WAIT_S or RETRY_ATTEMPTS, " +
+        "or pick a model with quota left (MODEL=high).\n",
+    );
+  }
+  process.exitCode = 1;
 }
 
 function describeInput(input: unknown): string {
@@ -193,4 +307,4 @@ function firstLine(text: string): string {
   return line.length > 120 ? `${line.slice(0, 117)}…` : line;
 }
 
-await main();
+await main().catch((error: unknown) => reportFailure(error));

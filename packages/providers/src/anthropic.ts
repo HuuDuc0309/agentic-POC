@@ -17,6 +17,7 @@
  */
 
 import type { StopReason, TurnEvent } from "@ai-agent/core";
+import { ProviderError } from "@ai-agent/core";
 
 import type { SseFrame } from "./sse.js";
 
@@ -40,7 +41,7 @@ function stopReasonOf(raw: unknown): StopReason {
   }
 }
 
-/** Extracts a `{"type":"error"}` frame into a thrown Error. */
+/** Extracts a `{"type":"error"}` frame into a thrown `ProviderError`. */
 function errorOf(frame: SseFrame): Error | null {
   let parsed: unknown;
   try {
@@ -53,7 +54,16 @@ function errorOf(frame: SseFrame): Error | null {
   if (record.type !== "error") return null;
   const error = record.error as Record<string, unknown> | undefined;
   const message = typeof error?.message === "string" ? error.message : frame.data;
-  return new Error(`provider error: ${message}`);
+  // The HTTP status was 200 (the stream had already started), but an
+  // `overloaded_error` is a blip worth retrying while `invalid_request_error`
+  // is ours to fix. The error type is the only signal available here.
+  const errorType = typeof error?.type === "string" ? error.type : "";
+  return new ProviderError({
+    provider: "nine-router",
+    message: `provider error: ${message}`,
+    retryable: errorType !== "invalid_request_error",
+    body: frame.data,
+  });
 }
 
 export async function* anthropicEvents(frames: AsyncIterable<SseFrame>): AsyncGenerator<TurnEvent> {
@@ -82,6 +92,11 @@ export async function* anthropicEvents(frames: AsyncIterable<SseFrame>): AsyncGe
       const message = payload.message as Record<string, unknown> | undefined;
       const usage = message?.usage as WireUsage | undefined;
       inputTokens = usage?.input_tokens ?? 0;
+      // A combo model (`high`) routes to a different upstream per call. Report
+      // who actually answered, or the trace attributes tokens to the wrong model.
+      if (typeof message?.model === "string") {
+        yield { type: "model_info", model: message.model };
+      }
       continue;
     }
 

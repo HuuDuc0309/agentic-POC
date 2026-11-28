@@ -18,10 +18,22 @@
  *     cheap defence; the real one is that tools must make progress.
  */
 
-import type { ContentBlock, ToolResultBlock, ToolUseBlock, TurnMessage } from "./messages.js";
+import { applyEvent, type Draft, finalizeToolInputs, newDraft } from "./events.js";
+import type { ToolResultBlock, ToolUseBlock, TurnMessage } from "./messages.js";
 import type { ModelProvider, TurnEvent, TurnRequest } from "./provider.js";
+import type { RetryInfo } from "./retry.js";
 import type { Tool, ToolContext } from "./tools.js";
 import type { TraceSink } from "./trace.js";
+
+/**
+ * How to ask for a turn.
+ *
+ * Streaming is the default and the primary contract: it shows arguments as they
+ * form and reports usage on every upstream. `complete` is opt-in because only
+ * the caller knows why the batch path is wanted (exercising the translated
+ * OpenAI shape, or a provider that cannot stream).
+ */
+export type TurnMode = "stream" | "complete";
 
 export interface LoopOptions {
   provider: ModelProvider;
@@ -32,6 +44,8 @@ export interface LoopOptions {
   /** Hard ceiling on provider calls per turn. Defaults to 20. */
   maxTurns?: number;
   temperature?: number;
+  /** `stream` unless the caller asks for the batch path. */
+  turnMode?: TurnMode;
   /** Cancels an in-flight provider request and any running tool. */
   signal?: AbortSignal;
   /** Streamed to the caller as they happen: text, thinking, usage, stop. */
@@ -40,6 +54,11 @@ export interface LoopOptions {
   onToolStart?: (call: ToolUseBlock) => void;
   /** Called after a tool returns, success or failure. */
   onToolEnd?: (call: ToolUseBlock, result: ToolResultBlock) => void;
+  /**
+   * Called when the provider waits before retrying a retryable failure. The
+   * return value is not used; this exists so a CLI can say "rate limited, 12s".
+   */
+  onRetry?: (info: RetryInfo) => void;
   /**
    * Optional sink for a full execution trace: every request, every frame, every
    * event, every tool call. The loop does not care where it goes.
@@ -58,7 +77,13 @@ export interface LoopResult {
   turns: number;
   /** Last usage figures seen, useful for a trace line. */
   usage: { inputTokens: number; outputTokens: number; estimated: boolean } | null;
+  /** Which wire path answered, e.g. `stream` or `complete`. */
+  wire: WirePath;
+  /** The upstream model that actually answered, when the provider reported one. */
+  model: string | null;
 }
+
+export type WirePath = "stream" | "complete";
 
 /** Thrown when the model exceeds `maxTurns` without finishing. */
 export class LoopLimitError extends Error {
@@ -68,77 +93,19 @@ export class LoopLimitError extends Error {
   }
 }
 
-interface AssistantDraft {
-  blocks: ContentBlock[];
+interface AssistantDraft extends Draft {
+  /** Kept for the trace only: the block that was open when the stream ended. */
   openIndex: number | null;
-  jsonByIndex: Map<number, string>;
 }
 
-function newDraft(): AssistantDraft {
-  return { blocks: [], openIndex: null, jsonByIndex: new Map() };
+function newAssistantDraft(): AssistantDraft {
+  return { ...newDraft(), openIndex: null };
 }
 
-/**
- * Convert one provider turn's `TurnEvent`s into assistant content blocks.
- *
- * Order of operations matters: fragments are accumulated per index and parsed
- * only when the block closes. Parsing per-fragment would fail on every call,
- * because a fragment is almost never valid JSON by itself.
- */
-function applyEvent(draft: AssistantDraft, event: TurnEvent): void {
-  switch (event.type) {
-    case "text_delta": {
-      const last = draft.blocks.at(-1);
-      if (last?.type === "text") last.text += event.text;
-      else draft.blocks.push({ type: "text", text: event.text });
-      return;
-    }
-    case "thinking_delta": {
-      const last = draft.blocks.at(-1);
-      if (last?.type === "thinking") last.thinking += event.thinking;
-      else draft.blocks.push({ type: "thinking", thinking: event.thinking });
-      return;
-    }
-    case "tool_use_start": {
-      draft.blocks.push({ type: "tool_use", id: event.id, name: event.name, input: {} });
-      draft.openIndex = event.index;
-      draft.jsonByIndex.set(event.index, "");
-      return;
-    }
-    case "tool_use_delta": {
-      draft.jsonByIndex.set(
-        event.index,
-        (draft.jsonByIndex.get(event.index) ?? "") + event.partialJson,
-      );
-      return;
-    }
-    case "usage":
-    case "stop":
-      return;
-  }
-}
-
-/** Parse accumulated JSON for each tool block. Empty input is `{}`, not an error. */
-function finalizeToolInputs(draft: AssistantDraft): void {
-  const toolBlocks = draft.blocks.filter((b): b is ToolUseBlock => b.type === "tool_use");
-  // The provider numbers blocks by index across all block types, so pair the
-  // tool blocks with their fragments in the order both arrived.
-  const indices = [...draft.jsonByIndex.keys()].sort((a, b) => a - b);
-  toolBlocks.forEach((block, i) => {
-    const index = indices[i];
-    const raw = index === undefined ? "" : (draft.jsonByIndex.get(index) ?? "");
-    if (raw.trim() === "") {
-      block.input = {};
-      return;
-    }
-    try {
-      block.input = JSON.parse(raw);
-    } catch {
-      // A malformed fragment is a model bug, not a crash. Record it in the tool
-      // result path below by leaving input empty; validation will reject it.
-      block.input = {};
-    }
-  });
+/** See `events.ts`: the event grammar is shared with the batch wire path. */
+function applyEventTo(draft: AssistantDraft, event: TurnEvent): void {
+  if (event.type === "tool_use_start") draft.openIndex = event.index;
+  applyEvent(draft, event);
 }
 
 export class AgentLoop {
@@ -157,7 +124,7 @@ export class AgentLoop {
    * failed turn does not corrupt the session.
    */
   async run(history: TurnMessage[], userText: string, cwd: string): Promise<LoopResult> {
-    const { provider, tools, model, system, maxTokens } = this.options;
+    const { tools, model, system, maxTokens } = this.options;
     const maxTurns = this.options.maxTurns ?? 20;
     const messages: TurnMessage[] = [...history, { role: "user", content: userText }];
     const toolSpecs = tools.map(({ name, description, inputSchema }) => ({
@@ -168,6 +135,10 @@ export class AgentLoop {
 
     let usage: LoopResult["usage"] = null;
     let turns = 0;
+    let answeredBy: string | null = null;
+
+    const wire = this.chooseWire();
+    const usingComplete = wire === "complete";
 
     this.trace("run.start", {
       model,
@@ -178,6 +149,7 @@ export class AgentLoop {
       tools: toolSpecs.map((spec) => spec.name),
       system,
       userText,
+      wire,
     });
 
     while (turns < maxTurns) {
@@ -186,18 +158,19 @@ export class AgentLoop {
       if (this.options.temperature !== undefined) request.temperature = this.options.temperature;
       if (this.options.signal !== undefined) request.signal = this.options.signal;
       if (this.options.trace !== undefined) request.trace = this.options.trace;
+      if (this.options.onRetry !== undefined) request.onRetry = this.options.onRetry;
 
       // The full outgoing payload, before any provider sees it. This is the
       // single most useful record in the file: it is exactly what the model got.
       // `trace` is stripped first: structuredClone cannot clone a function, and a
       // sink is not part of what goes on the wire anyway.
-      const { trace: _sink, ...wireRequest } = request;
-      this.trace("request", { turn: turns, request: structuredClone(wireRequest) });
+      const { trace: _sink, onRetry: _retry, ...wireRequest } = request;
+      this.trace("request", { turn: turns, wire, request: structuredClone(wireRequest) });
 
-      const draft = newDraft();
+      const draft = newAssistantDraft();
       let stopReason = "other";
 
-      for await (const event of provider.streamTurn(request)) {
+      for await (const event of this.turnEvents(request, usingComplete)) {
         // Per-event record. Noisy on purpose: the point is to see the stream.
         this.trace("event", { turn: turns, event });
         if (event.type === "usage") {
@@ -207,7 +180,8 @@ export class AgentLoop {
             estimated: event.estimated,
           };
         } else if (event.type === "stop") stopReason = event.reason;
-        else applyEvent(draft, event);
+        else if (event.type === "model_info") answeredBy = event.model;
+        else applyEventTo(draft, event);
         this.options.onEvent?.(event);
       }
 
@@ -224,8 +198,18 @@ export class AgentLoop {
           usage,
           text: textOfLast(messages),
           messageCount: messages.length,
+          wire,
+          model: answeredBy,
         });
-        return { messages, text: textOfLast(messages), stopReason, turns, usage };
+        return {
+          messages,
+          text: textOfLast(messages),
+          stopReason,
+          turns,
+          usage,
+          wire,
+          model: answeredBy,
+        };
       }
 
       const results: ToolResultBlock[] = [];
@@ -237,6 +221,37 @@ export class AgentLoop {
 
     this.trace("run.limit", { turns, maxTurns });
     throw new LoopLimitError(maxTurns);
+  }
+
+  /**
+   * `complete` only when the caller asked for it and the provider can do it.
+   * Asking for `complete` from a streaming-only provider falls back rather than
+   * failing at 2am.
+   */
+  private chooseWire(): WirePath {
+    if (this.options.turnMode !== "complete") return "stream";
+    const provider = this.options.provider;
+    const canComplete =
+      provider.capabilities?.completeTurn === true && typeof provider.completeTurn === "function";
+    return canComplete ? "complete" : "stream";
+  }
+
+  /**
+   * The two wire paths differ only in how many events arrive at once. A
+   * non-streaming answer is a batch; replaying it through the same per-event
+   * path keeps `applyEvent` the single place that knows the event grammar.
+   */
+  private async *turnEvents(
+    request: TurnRequest,
+    usingComplete: boolean,
+  ): AsyncGenerator<TurnEvent> {
+    const { provider } = this.options;
+    if (usingComplete && typeof provider.completeTurn === "function") {
+      const batch = await provider.completeTurn(request);
+      yield* batch;
+      return;
+    }
+    yield* provider.streamTurn(request);
   }
 
   private trace(kind: string, data: Record<string, unknown>): void {

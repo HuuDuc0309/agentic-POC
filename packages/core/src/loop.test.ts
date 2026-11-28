@@ -6,6 +6,7 @@ import type {
   ToolSpec,
   TurnEvent,
   TurnMessage,
+  TurnMode,
   TurnRequest,
 } from "./index.js";
 import { AgentLoop, LoopLimitError } from "./loop.js";
@@ -305,5 +306,134 @@ describe("AgentLoop", () => {
 
     expect(events).toEqual(["tool_use_start", "stop", "stop"]);
     expect(toolLog).toEqual(["start:echo", "end:echo"]);
+  });
+});
+
+/** A provider that can answer both ways, so `turnMode` can be exercised. */
+class DualProvider implements ModelProvider {
+  readonly id = "dual";
+  readonly capabilities = { completeTurn: true };
+  readonly streamCalls = { count: 0 };
+  readonly completeCalls = { count: 0 };
+
+  async *streamTurn(request: TurnRequest): AsyncIterable<TurnEvent> {
+    this.streamCalls.count += 1;
+    for (const event of this.events(request)) yield event;
+  }
+
+  completeTurn(request: TurnRequest): Promise<TurnEvent[]> {
+    this.completeCalls.count += 1;
+    return Promise.resolve(this.events(request));
+  }
+
+  countTokens(): Promise<number> {
+    return Promise.resolve(0);
+  }
+
+  private events(request: TurnRequest): TurnEvent[] {
+    const isFirst = request.messages.length === 1;
+    return isFirst
+      ? [
+          { type: "model_info", model: "upstream-x" },
+          { type: "tool_use_start", index: 0, id: "t", name: "echo" },
+          { type: "tool_use_delta", index: 0, partialJson: '{"text":"hi"}' },
+          { type: "stop", reason: "tool_use" },
+        ]
+      : [
+          { type: "model_info", model: "upstream-x" },
+          { type: "text_delta", text: "done" },
+          { type: "stop", reason: "end_turn" },
+        ];
+  }
+}
+
+describe("wire path", () => {
+  function makeDualLoop(provider: ModelProvider, turnMode?: TurnMode) {
+    return new AgentLoop({
+      provider,
+      tools: [echoTool()],
+      model: "requested-model",
+      system: "s",
+      maxTokens: 10,
+      ...(turnMode === undefined ? {} : { turnMode }),
+    });
+  }
+
+  test("defaults to streaming even when the provider can complete", async () => {
+    const provider = new DualProvider();
+    const result = await makeDualLoop(provider).run([], "go", "/tmp");
+    expect(result.wire).toBe("stream");
+    expect(provider.streamCalls.count).toBe(2);
+    expect(provider.completeCalls.count).toBe(0);
+  });
+
+  test("turnMode complete uses the batch path for every turn", async () => {
+    const provider = new DualProvider();
+    const result = await makeDualLoop(provider, "complete").run([], "go", "/tmp");
+    expect(result.wire).toBe("complete");
+    expect(provider.completeCalls.count).toBe(2);
+    expect(provider.streamCalls.count).toBe(0);
+    expect(result.text).toBe("done");
+  });
+
+  test("the batch path produces the same messages as the stream path", async () => {
+    const streamed = await makeDualLoop(new DualProvider(), "stream").run([], "go", "/tmp");
+    const batched = await makeDualLoop(new DualProvider(), "complete").run([], "go", "/tmp");
+    expect(batched.messages).toEqual(streamed.messages);
+  });
+
+  test("asking a streaming-only provider for complete falls back, not fails", async () => {
+    const provider = new ScriptedProvider([
+      [
+        { type: "text_delta", text: "streamed" },
+        { type: "stop", reason: "end_turn" },
+      ],
+    ]);
+    const result = await makeDualLoop(provider, "complete").run([], "go", "/tmp");
+    expect(result.wire).toBe("stream");
+    expect(result.text).toBe("streamed");
+  });
+
+  test("the upstream model that answered is reported, not the requested one", async () => {
+    const result = await makeDualLoop(new DualProvider()).run([], "go", "/tmp");
+    expect(result.model).toBe("upstream-x");
+  });
+
+  test("a run without a model_info reports null rather than guessing", async () => {
+    const provider = new ScriptedProvider([
+      [
+        { type: "text_delta", text: "x" },
+        { type: "stop", reason: "end_turn" },
+      ],
+    ]);
+    const result = await makeDualLoop(provider).run([], "go", "/tmp");
+    expect(result.model).toBeNull();
+  });
+
+  test("onRetry from the provider is forwarded to the caller", async () => {
+    const seen: number[] = [];
+    const provider: ModelProvider = {
+      id: "retrying",
+      async *streamTurn(request) {
+        request.onRetry?.({
+          attempt: 1,
+          maxAttempts: 4,
+          delayMs: 2000,
+          error: new Error("429"),
+        });
+        yield { type: "stop", reason: "end_turn" };
+      },
+      countTokens: () => Promise.resolve(0),
+    };
+    const loop = new AgentLoop({
+      provider,
+      tools: [],
+      model: "m",
+      system: "s",
+      maxTokens: 10,
+      onRetry: (info) => seen.push(info.delayMs),
+    });
+    await loop.run([], "go", "/tmp");
+    expect(seen).toEqual([2000]);
   });
 });

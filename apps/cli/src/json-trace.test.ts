@@ -126,4 +126,59 @@ describe("groupTurns", () => {
     );
     expect(summary.failed).toBe(false);
   });
+
+  test("the wire path and the model that answered are in the summary", () => {
+    const { turns, summary } = groupTurns(
+      records(
+        ["request", { turn: 1, wire: "complete", request: {} }],
+        ["event", { event: { type: "model_info", model: "deepseek-v4.1-flash" } }],
+        ["run.end", { stopReason: "end_turn", wire: "complete", model: "deepseek-v4.1-flash" }],
+      ),
+    );
+    // A combo model is not an upstream; without this line the trace credits the
+    // wrong model for the answer.
+    expect(turns[0]?.wire).toBe("complete");
+    expect(turns[0]?.stream.model).toBe("deepseek-v4.1-flash");
+    expect(summary.wire).toBe("complete");
+    expect(summary.answeredBy).toBe("deepseek-v4.1-flash");
+  });
+
+  test("a retry is recorded as a wait, not as a failure", () => {
+    const { turns, summary } = groupTurns(
+      records(
+        ["request", { turn: 1, request: {} }],
+        ["http.response", { status: 503, statusText: "Service Unavailable", elapsedMs: 90 }],
+        ["http.error", { status: 503, body: "quota" }],
+        [
+          "http.retry",
+          { attempt: 1, maxAttempts: 4, delayMs: 1000, status: 503, message: "quota" },
+        ],
+        ["http.response", { status: 200, statusText: "OK", elapsedMs: 40 }],
+        ["run.end", { stopReason: "end_turn" }],
+      ),
+    );
+    expect(turns[0]?.http?.retries).toEqual([
+      { attempt: 1, delayMs: 1000, status: 503, message: "quota" },
+    ]);
+    expect(summary.retries).toBe(1);
+    // The run succeeded: the earlier 503 must not make it look failed.
+    expect(summary.failed).toBe(false);
+  });
+
+  test("retries is 0, not absent, on a clean run", () => {
+    const { summary } = groupTurns(
+      records(["request", { turn: 1, request: {} }], ["run.end", { stopReason: "end_turn" }]),
+    );
+    expect(summary.retries).toBe(0);
+  });
+
+  test("the non-streaming body shape is recorded on the turn", () => {
+    const { turns } = groupTurns(
+      records(
+        ["request", { turn: 1, wire: "complete", request: {} }],
+        ["http.body", { shape: "openai.chat.completion", eventCount: 4 }],
+      ),
+    );
+    expect(turns[0]?.http?.bodyShape).toBe("openai.chat.completion");
+  });
 });

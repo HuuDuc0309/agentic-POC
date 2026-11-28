@@ -38,6 +38,8 @@ interface ToolView {
 
 interface TurnView {
   turn: number;
+  /** Which wire path this call used: `stream` or `complete`. */
+  wire?: string;
   request?: {
     model?: unknown;
     system?: unknown;
@@ -55,6 +57,10 @@ interface TurnView {
     statusText?: unknown;
     elapsedMs?: unknown;
     headers?: unknown;
+    /** Waits the provider took before retrying, in ms. Empty when none. */
+    retries?: Array<{ attempt: number; delayMs: number; status?: number; message?: string }>;
+    /** `anthropic.message` or `openai.chat.completion` on the non-streaming path. */
+    bodyShape?: unknown;
     /** Present when the request failed. */
     error?: string;
   };
@@ -63,6 +69,8 @@ interface TurnView {
     text: string;
     /** Only present for models that emit thinking blocks. */
     thinking?: string;
+    /** The upstream that answered, which a combo model does not name. */
+    model?: string;
     usage?: { inputTokens: number; outputTokens: number; estimated: boolean };
     stopReason?: string;
     /** Number of raw SSE frames, even when the frames themselves are not kept. */
@@ -169,6 +177,7 @@ export function groupTurns(records: TraceRecord[]): {
       const request = (data.request ?? {}) as Record<string, unknown>;
       current = {
         turn: typeof data.turn === "number" ? data.turn : turns.length + 1,
+        ...(typeof data.wire === "string" ? { wire: data.wire } : {}),
         request: {
           model: request.model,
           maxTokens: request.maxTokens,
@@ -193,9 +202,15 @@ export function groupTurns(records: TraceRecord[]): {
           ...pick(data, ["url", "method", "bodyBytes", "headers"]),
         };
         break;
-      case "http.response":
+      case "http.response": {
         current.http = { ...current.http, ...pick(data, ["status", "statusText", "elapsedMs"]) };
+        // A later success means the earlier failure was an intermediate attempt:
+        // the wait belongs in `retries`, not in `error`, or a green run reads red.
+        if (typeof data.status === "number" && data.status >= 200 && data.status < 300) {
+          delete current.http.error;
+        }
         break;
+      }
       case "http.error":
         current.http = {
           ...current.http,
@@ -203,6 +218,24 @@ export function groupTurns(records: TraceRecord[]): {
           // The gateway puts the real reason in the body, not the status line.
           error: String(data.body ?? "").slice(0, 1000),
         };
+        break;
+      case "http.retry": {
+        // A wait that happened, not a failure. Keeping it separate from `error`
+        // is what lets a successful run still show that it hit the quota.
+        const retries = current.http?.retries ?? [];
+        retries.push({
+          attempt: Number(data.attempt ?? 0),
+          delayMs: Number(data.delayMs ?? 0),
+          ...(typeof data.status === "number" ? { status: data.status } : {}),
+          ...(typeof data.message === "string" ? { message: data.message } : {}),
+        });
+        current.http = { ...current.http, retries };
+        break;
+      }
+      case "http.body":
+        // The non-streaming path's answer shape. Useful right next to the wire,
+        // since `complete` is how the OpenAI translation gets exercised.
+        current.http = { ...current.http, bodyShape: data.shape };
         break;
       case "sse.frame":
         current.stream.frameCount += 1;
@@ -258,10 +291,15 @@ export function groupTurns(records: TraceRecord[]): {
       (sum, t) => sum + t.tools.filter((tool) => tool.result?.isError === true).length,
       0,
     ),
+    // Zero is the honest answer for "did this run wait on the quota", so the key
+    // is always present instead of appearing only on a bad day.
+    retries: turns.reduce((sum, t) => sum + (t.http?.retries?.length ?? 0), 0),
     usage: runEnd?.usage ?? lastUsage(turns),
     stopReason: runEnd?.stopReason ?? turns.at(-1)?.stream.stopReason,
     text: runEnd?.text ?? turns.at(-1)?.stream.text,
   };
+  if (runEnd?.wire !== undefined) summary.wire = runEnd.wire;
+  if (runEnd?.model !== undefined && runEnd.model !== null) summary.answeredBy = runEnd.model;
 
   // A run that ended in a failed HTTP call has no stop reason and no text. Say so
   // in the summary, or the empty fields read like a parser bug.
@@ -304,6 +342,11 @@ function applyEvent(turn: TurnView, event: Record<string, unknown>): void {
       return;
     case "stop":
       turn.stream.stopReason = String(event.reason ?? "other");
+      return;
+    case "model_info":
+      // The combo model is not the model that answered. Record the real one so a
+      // trace does not attribute an upstream's output to `high`.
+      turn.stream.model = String(event.model ?? "");
       return;
     default:
       // tool_use_delta fragments are not kept: the parsed input on `assistant`

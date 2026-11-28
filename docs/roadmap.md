@@ -45,7 +45,7 @@ cut from Phase 9/10/11 — they sit behind Phase 8, so losing them breaks nothin
 |---|---|---|---|
 | 0 | Scaffold | 2 | ✅ `pnpm test` green, 6 packages resolve, seed repo in `sandbox/` |
 | 1 | Raw SSE loop | 3.5 | ✅ `pnpm agent "..."` answers by calling 2 hardcoded tools |
-| 2 | Provider layer | 3 | Offline tests; both `high` and `ag/claude-sonnet-4-6` work |
+| 2 | Provider layer | 3 | ✅ Offline tests; `high` streams and completes |
 | 3 | Tool registry + 6 tools | 3.5 | Agent fixes the seeded bug in `sandbox/` |
 | 4 | Context + compaction | 2.5 | 30-turn conversation, `/trace` shows the compaction |
 | 5 | Permissions + hooks | 2.5 | `shell_exec` blocked until approved |
@@ -60,19 +60,34 @@ cut from Phase 9/10/11 — they sit behind Phase 8, so losing them breaks nothin
 
 - **9router `high` is a combo.** It routes to `deepseek-v4.1-flash` here, emits
   `thinking` blocks nobody asked for, and reports `usage: 0` on the tool-use path.
-  Use `ag/claude-sonnet-4-6` when debugging the loop.
   *(Phase 1 re-measured: on 2026-11-27 `high` returned real usage, 2561/58. The
   zero-usage behaviour depends on which upstream it routes to, so never trust the
-  absolute numbers — the `estimated` flag is the only stable signal.)*
-- **`count_tokens` works on this gateway** for both models and returns
-  `{"input_tokens": N}`. Still guarded by a `chars/4` fallback because a combo
-  model has no single stable upstream.
+  absolute numbers — the `estimated` flag is the only stable signal.)* The loop
+  now records `model_info`, so the real upstream is visible instead of guessed.
+- **`count_tokens` answers with SSE, not JSON.** `POST /v1/messages/count_tokens`
+  returns `event: message_start` + `data: {"message":{"usage":{"input_tokens":N}}}`.
+  `parseTokenCount` reads the frame; the `chars/4` fallback stays for the day a
+  combo route fails.
+  *(Phase 1 recorded `{"input_tokens": 3}` — that was `response.json()` silently
+  landing in the `catch` of an estimator, not the endpoint's real reply.)*
 - **`tool_use.id` survives the round trip.** Sending the same id back with a
   `tool_result` is accepted; the id is not rewritten between turns.
-- **`stream: false` + tools returns OpenAI `chat.completion`** from the
-  `/v1/messages` endpoint. Both shapes are normalized in Phase 2.
-- **`usage` only exists on the streaming path** (`message_delta`), and can carry
-  `"estimated": true`.
+- **`stream: false` has two shapes, decided by the route.** `high` returns
+  Anthropic `message` (real usage); Gemini-routed models return OpenAI
+  `chat.completion` with `tool_calls[].function.arguments` as a JSON *string*.
+  `normalizeCompletion` folds both into the same `TurnEvent` list.
+- **`usage` is on the non-streaming body too** (`usage.input_tokens/output_tokens`
+  in either shape), and can carry `"estimated": true` when the route guesses.
+- **Rate limits arrive as 503 wrapping an upstream 429**, with `retry-after` on
+  the response and `(reset after 1m 44s)` in the body. A 503 "model not found"
+  body looks identical at the status line — read the quoted `[status]` in the body
+  before deciding to retry.
+- **`ag/claude-sonnet-4-6` is quota-blocked upstream** (as of 2026-11-28:
+  `RESOURCE_EXHAUSTED`, reset ~118h). The combo `high` is the usable model; when
+  it rate-limits, wait and retry rather than switching.
+- **The combo emits parallel tool calls.** Measured: text at index 0, two
+  `tool_use` blocks at indices 1 and 2 in a single turn, each with its own
+  arguments. `SSE_PARALLEL_TOOL_USE` keeps the capture.
 - The remote gateway at `160.187.229.104:20128` is plain HTTP, bind `0.0.0.0`.
   Fine for learning; never put a real key in git.
 - **`corepack enable` needs admin on this machine.** `C:\Program Files\nodejs` is

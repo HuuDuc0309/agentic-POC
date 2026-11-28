@@ -21,9 +21,9 @@ tsx vẫn chạy.
 ## 2. Kiểm tra sức khoẻ (không cần mạng, không cần key)
 
 ```powershell
-corepack pnpm test          # 41 test xanh
+corepack pnpm test          # 123 test xanh
 corepack pnpm typecheck     # không in gì = OK
-corepack pnpm lint          # "Checked 47 files ... No fixes applied"
+corepack pnpm lint          # "Checked 66 files ... No fixes applied"
 ```
 
 Chạy một file test cụ thể:
@@ -31,6 +31,7 @@ Chạy một file test cụ thể:
 ```powershell
 npx vitest run packages/providers/src/sse.test.ts
 npx vitest run packages/core/src/loop.test.ts
+npx vitest run packages/providers/src/nineRouter.test.ts   # retry + cả hai shape
 npx vitest run -t "trailing CR"                    # theo tên test
 ```
 
@@ -132,8 +133,11 @@ notepad .env
 
 # xem kết quả (file luôn nằm ở repo root)
 Get-Item trace.json | Select-Object Length
-(Get-Content trace.json -Raw | ConvertFrom-Json).records | Group-Object kind | Sort-Object Name
+(Get-Content trace.json -Raw | ConvertFrom-Json).summary
 ```
+
+`summary` (thêm ở Phase 2) trả lời nhanh bốn câu: chạy đường nào (`wire`), ai trả lời
+(`answeredBy`), có phải chờ quota không (`retries`), và hỏng ở đâu nếu hỏng (`failure`).
 
 Kiểm tra trace đang bật hay tắt — dòng đầu của mỗi lần chạy:
 
@@ -143,6 +147,46 @@ trace: on -> E:\agentic-POC\trace.json
 ```
 
 Chi tiết đầy đủ: `docs/phase1-trace-json.md`.
+
+---
+
+## 6c. Đường non-streaming (`--complete`)
+
+```powershell
+# một phát
+corepack pnpm agent --complete "Read src/math.ts and tell me what the bug is"
+
+# hoặc đặt qua env, dùng cho cả REPL
+$env:TURN_MODE="complete"; corepack pnpm agent "Read src/greet.ts"; Remove-Item Env:\TURN_MODE
+```
+
+Mặc định là `stream`. `--complete` xin cả lượt một lần: đường này đi qua
+`normalizeCompletion` nên nó là cách duy nhất chạm vào phần dịch shape OpenAI. Xem lại bằng
+`summary.wire` và `summary.answeredBy` trong trace.
+
+---
+
+## 6d. Retry khi gateway rate-limit
+
+Gateway trả 503 bọc lỗi 429 kèm `retry-after`. Provider tự đợi rồi gọi lại; CLI in một dòng
+mỗi lần chờ:
+
+```
+rate limited — HTTP 503, retrying in 8s (server asked for 27s) (attempt 2/2)
+```
+
+```powershell
+# trần chờ mỗi lần thử (mặc định 300s), số lần thử (mặc định 4)
+$env:RETRY_MAX_WAIT_S="8"; $env:RETRY_ATTEMPTS="2"
+corepack pnpm agent "Say hi."
+Remove-Item Env:\RETRY_MAX_WAIT_S, Env:\RETRY_ATTEMPTS
+
+# hỏng nhanh thay vì đợi
+$env:RETRY_MAX_WAIT_S="0"; corepack pnpm agent "Say hi."; Remove-Item Env:\RETRY_MAX_WAIT_S
+```
+
+Khi hết lượt thử, CLI in một dòng `run failed — ...` kèm gợi ý, không phải stack trace. Chi
+tiết từng lần nằm trong `summary.retries` của trace.
 
 ---
 
@@ -173,7 +217,7 @@ git status --short --ignored | Select-String sandbox   # thấy nó
 
 ```powershell
 git log --oneline
-git tag -l                    # phase-0 chưa có, phase-1 có
+git tag -l                    # phase-0, phase-1, phase-2
 git status --short
 ```
 
