@@ -217,7 +217,7 @@ git status --short --ignored | Select-String sandbox   # thấy nó
 
 ```powershell
 git log --oneline
-git tag -l                    # phase-0, phase-1, phase-2
+git tag -l                    # phase-1, phase-2 (phase-0 không có tag)
 git status --short
 ```
 
