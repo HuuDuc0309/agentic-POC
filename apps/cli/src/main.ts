@@ -74,20 +74,27 @@ async function main(): Promise<void> {
   const trace =
     traceFile === undefined
       ? undefined
-      : new JsonFileTrace(traceFile, {
-          app: "ai-agent",
-          phase: 1,
-          model,
-          baseUrl,
-          sandboxDir,
-          prompt: oneShot === "" ? "(repl)" : oneShot,
-        });
+      : new JsonFileTrace(
+          traceFile,
+          {
+            app: "ai-agent",
+            phase: 1,
+            model,
+            baseUrl,
+            sandboxDir,
+            prompt: oneShot === "" ? "(repl)" : oneShot,
+          },
+          // Every SSE frame and event, kept only on request. The grouped `turns`
+          // view is the readable default; raw is for when it hides the bug.
+          { raw: process.env.TRACE_RAW === "1" },
+        );
   if (trace === undefined) {
     process.stderr.write("trace: off (set TRACE_FILE=trace.json in .env to enable)\n");
   } else {
     // Print the absolute path up front. A relative TRACE_FILE resolves against the
     // current directory, so the file may not be where the user is looking.
     process.stderr.write(`trace: on -> ${trace.path}\n`);
+    if (process.env.TRACE_RAW === "1") process.stderr.write("trace: raw records included\n");
   }
 
   const provider = new NineRouterProvider({ baseUrl, apiKey });

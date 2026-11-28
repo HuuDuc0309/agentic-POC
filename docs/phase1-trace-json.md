@@ -59,82 +59,128 @@ Bốn lý do thường gặp khi tưởng là có file mà không có:
 
 ---
 
-## Phần 2. Cấu trúc file
+## Phần 2. Cấu trúc file (đã gộp theo lượt)
+
+Mỗi lần gọi model là **một object trong `turns`**. Không còn hàng trăm record phẳng.
 
 ```jsonc
 {
-  "meta": {
-    "app": "ai-agent",
-    "phase": 1,
-    "model": "high",
-    "baseUrl": "http://160.187.229.104:20128",
-    "sandboxDir": "E:\\agentic-POC\\sandbox",
-    "prompt": "Fix the bug in src/math.ts so all three tests pass",
-    "mode": "one-shot",          // hoặc "repl"
-    "finishedAt": "2026-11-27T10:47:15.043Z",
-    "records": 499
+  "meta": { "model": "high", "prompt": "...", "mode": "one-shot", "records": 15, "groupedTurns": 1 },
+
+  "summary": {
+    "turns": 2,              // số lần gọi model
+    "toolCalls": 1,
+    "failedToolCalls": 0,
+    "usage": { "inputTokens": 2381, "outputTokens": 173, "estimated": true },
+    "stopReason": "end_turn",
+    "text": "The bug is in src/math.ts...",   // câu trả lời cuối
+    "failed": false
   },
-  "records": [
-    { "seq": 1, "at": "...", "kind": "run.start", "data": { ... } },
-    { "seq": 2, "at": "...", "kind": "request",   "data": { ... } },
-    ...
-  ]
+
+  "turns": [
+    {
+      "turn": 1,
+      "request": {            // model NHẬN gì
+        "model": "high",
+        "system": "You are a coding agent...",
+        "messages": [ { "role": "user", "content": "Read src/math.ts" } ],
+        "tools": ["read_file", "write_file"]      // chỉ tên, không kèm schema
+      },
+      "http": {               // đi trên dây thế nào
+        "url": ".../v1/messages", "method": "POST", "bodyBytes": 941,
+        "status": 200, "elapsedMs": 430,
+        "headers": { "x-api-key": "…f20288" }
+      },
+      "stream": {             // model TRẢ LỜI gì
+        "text": "I'll read the file first.",      // đã nối sẵn, không phải từng delta
+        "thinking": "...",                        // chỉ có nếu model phát thinking
+        "usage": { "inputTokens": 2259, "outputTokens": 6, "estimated": true },
+        "stopReason": "tool_use",
+        "frameCount": 11,                         // bao nhiêu khung SSE
+        "eventCount": 7,                          // bao nhiêu TurnEvent
+        "toolCalls": [ { "id": "...", "name": "read_file", "input": { "path": "src/math.ts" } } ]
+      },
+      "tools": [              // tool chạy thật, input và output cạnh nhau
+        {
+          "name": "read_file", "id": "...", "input": { "path": "src/math.ts" },
+          "result": { "content": "/** Adds two numbers...", "isError": false }
+        }
+      ],
+      "assistant": [ { "type": "text", "text": "I'll read the file first." } ]
+    },
+    { "turn": 2, "request": { "messages": [ "...3 messages..." ] } }
+  ],
+
+  "raw": "omitted — set TRACE_RAW=1 to include all 15 records"
 }
 ```
 
-`records` là **mảng phẳng, sắp theo thời gian**. Mỗi phần tử có:
+### Đọc theo thứ tự này
 
-| Field | Nghĩa |
+| Nhìn vào | Trả lời câu hỏi |
 |---|---|
-| `seq` | số thứ tự tăng dần, dùng khi hai record cùng timestamp |
-| `at` | thời điểm ISO-8601 |
-| `kind` | loại sự kiện (bảng dưới) |
-| `data` | chi tiết tuỳ `kind` |
+| `summary` | chạy xong chưa? bao nhiêu lượt? lỗi không? tốn bao nhiêu token? |
+| `turns[n].request.messages` | lượt n đã gửi cho model đúng cái gì |
+| `turns[n].stream.text` | model nói gì ở lượt đó (đã nối sẵn) |
+| `turns[n].tools[]` | tool nào chạy, input gì, trả về gì, lỗi không |
+| `turns[n].http` | status, thời gian, số byte |
 
-**Vì sao mảng phẳng thay vì cây lồng nhau?** Vì bạn đọc được bằng `jq`, `grep`, hay
-`Where-Object` mà không cần hiểu cấu trúc. Muốn "mọi tool call" chỉ cần lọc `kind`.
+### `raw` — chỉ khi cần
+
+Mặc định **không có** `sse.frame` và `event` riêng lẻ: đó chính là thứ làm file không đọc nổi.
+Khi cần xem từng khung (ví dụ nghi parser bỏ sót), bật:
+
+```powershell
+$env:TRACE_FILE="trace.json"; $env:TRACE_RAW="1"; corepack pnpm agent "..."
+```
+
+Lúc đó file có thêm mảng `raw` chứa đủ mọi record theo thứ tự.
+
+### Vì sao vẫn giữ record thô trong code
+
+Vì `record()` là chỗ **duy nhất** biết sự thật; việc gộp là *trình bày*. Tách hai thứ đó ra
+nghĩa là thêm cách xem mới (bảng, HTML, log) không phải sửa loop. Hàm `groupTurns` là
+hàm thuần: nhận mảng record, trả object — nên test được mà không cần chạy agent.
 
 ---
 
-## Phần 3. 10 loại record
+## Phần 3. Các loại record (tầng thô)
 
-| `kind` | Ai ghi | Nghĩa |
+Bạn chỉ thấy những loại này khi `TRACE_RAW=1`, hoặc khi đọc code. Nhưng biết chúng giúp
+hiểu `turns` được dựng từ đâu.
+
+| `kind` | Ai ghi | Đi vào `turns` thành |
 |---|---|---|
-| `run.start` | loop | bắt đầu một lượt người dùng: model, tools, system prompt, câu hỏi |
-| `request` | loop | **toàn bộ payload chuẩn bị gửi model** (messages + tools + system) |
-| `http.request` | provider | request HTTP thật: URL, headers (key đã che), body, số byte |
-| `http.response` | provider | status, headers trả về, thời gian phản hồi |
-| `http.error` | provider | khi HTTP lỗi: status + body lỗi |
-| `sse.frame` | provider | **từng khung SSE thô** gateway gửi về |
-| `event` | loop | từng `TurnEvent` sau khi chuẩn hoá |
-| `assistant` | loop | assistant message hoàn chỉnh sau một lượt (blocks đã ghép) |
-| `tool.start` | loop | trước khi chạy tool: tên, id, input đã parse |
-| `tool.end` | loop | sau khi tool chạy: nội dung trả về, `isError` |
-| `run.end` | loop | kết thúc: tổng turns, stop reason, usage, text cuối |
-| `run.limit` | loop | chạm `maxTurns` (chỉ khi lỗi) |
+| `run.start` | loop | `summary.prompt`, `summary.system`, `summary.model` |
+| `request` | loop | **mở một turn mới** → `turns[n].request` |
+| `http.request` | provider | `turns[n].http` (url, bodyBytes, headers) |
+| `http.response` | provider | `turns[n].http` (status, elapsedMs) |
+| `http.error` | provider | `turns[n].http.error` + `summary.failure` |
+| `sse.frame` | provider | chỉ tăng `stream.frameCount` |
+| `event` | loop | cộng dồn thành `stream.text` / `thinking` / `usage` / `stopReason` |
+| `assistant` | loop | `turns[n].assistant` + `stream.toolCalls` |
+| `tool.start` | loop | thêm phần tử vào `turns[n].tools` |
+| `tool.end` | loop | gắn `result` vào phần tử khớp `id` |
+| `run.end` | loop | `summary.usage`, `summary.stopReason`, `summary.text` |
+| `run.limit` | loop | `summary.failed = true` |
 
 Thứ tự điển hình của một lượt:
 
 ```
-run.start
-  request        ← lượt 1 gửi gì
+request        ← mở turn mới
   http.request
   http.response
-  sse.frame × N  ← gateway trả gì
-  event × N      ← đã chuẩn hoá
-  assistant      ← ghép thành message
+  sse.frame × N  ← chỉ đếm, không lưu (trừ TRACE_RAW=1)
+  event × N      ← cộng dồn thành text/usage/stop
+  assistant      ← chốt nội dung lượt
   tool.start
   tool.end
-  request        ← lượt 2, giờ đã có tool_result trong messages
-  ...
-  run.end
+request        ← turn kế tiếp
 ```
 
 Chú ý **`request` xuất hiện trước `http.request`**, và cả hai đều chứa body. Khác nhau:
 - `request` = những gì **loop** định gửi (object TypeScript).
 - `http.request` = những gì **thực sự lên dây** (đã map sang snake_case, đã đo byte).
-
-Nếu hai cái khác nhau, lỗi nằm ở `nineRouter.ts` `toWireMessage` / `toWireTool`.
 
 ---
 
@@ -146,91 +192,94 @@ Chạy:
 $env:TRACE_FILE="trace.json"; corepack pnpm agent "Read src/math.ts and tell me the bug"; Remove-Item Env:\TRACE_FILE
 ```
 
-### 4.1. Câu hỏi: agent gửi gì đi?
+Mở file. Bạn thấy ngay `summary` ở đầu — trả lời được 80% câu hỏi mà không cần đọc gì thêm.
+
+### 4.1. Xem nhanh toàn cảnh (một lệnh)
+
+Lệnh này in ra đúng thứ tự bạn cần đọc:
+
+```powershell
+node -e "const t=require('./trace.json');for(const x of t.turns){console.log('TURN '+x.turn+' | '+x.http.status+' '+x.http.elapsedMs+'ms | '+x.stream.frameCount+' frames -> '+(x.stream.stopReason||'-'));console.log('  sent: '+x.request.messages.length+' messages');for(const y of x.tools)console.log('  '+y.name+'('+JSON.stringify(y.input)+') -> '+(y.result&&y.result.isError?'ERROR ':'')+JSON.stringify((y.result&&y.result.content||'').slice(0,60)));}"
+```
+
+Kết quả thật:
+
+```
+TURN 1 | 200 430ms | 11 frames -> tool_use
+  sent: 1 messages
+  read_file({"path":"src/math.ts"}) -> "/** Adds two numbers. Intentionally buggy: fails on negative"
+TURN 2 | 200 417ms | 60 frames -> end_turn
+  sent: 3 messages
+```
+
+Hai dòng = hai lượt gọi model. Không còn 60 dòng `sse.frame` rải rác.
+
+### 4.2. Agent gửi gì đi?
 
 ```powershell
 $t = Get-Content trace.json -Raw | ConvertFrom-Json
-($t.records | Where-Object kind -eq "http.request")[0].data |
-  Select-Object url, bodyBytes, @{n="headers";e={$_.headers | ConvertTo-Json -Compress}} |
-  Format-List
+$t.turns[0].http | Format-List url, method, bodyBytes, status, elapsedMs
 ```
-
-Kết quả:
 
 ```
 url       : http://160.187.229.104:20128/v1/messages
-bodyBytes : 3721
-headers   : {"content-type":"application/json","x-api-key":"…f20288","anthropic-version":"2023-06-01"}
+method    : POST
+bodyBytes : 941
+status    : 200
+elapsedMs : 430
 ```
 
-`x-api-key` **đã bị che**, chỉ còn 6 ký tự cuối. Trace không bao giờ chứa key thật.
+`x-api-key` chỉ còn 6 ký tự cuối (`…f20288`). Trace không bao giờ chứa key thật.
 
-Xem body đầy đủ:
+Xem đúng messages gửi kèm:
 
 ```powershell
-($t.records | Where-Object kind -eq "http.request")[0].data.body | ConvertTo-Json -Depth 10
+$t.turns[0].request.messages | ConvertTo-Json -Depth 10
 ```
 
-Bạn sẽ thấy đúng cái model nhận: `model`, `system`, `messages`, `tools` (kèm
-`input_schema`), `max_tokens`, `stream: true`.
+### 4.3. Model trả lời gì?
 
-### 4.2. Câu hỏi: gateway trả gì về?
+`stream.text` đã được **nối sẵn** từ tất cả `text_delta` — đây chính là thứ bạn thấy
+hiện dần trên màn hình:
 
 ```powershell
-$t.records | Where-Object kind -eq "sse.frame" |
-  Select-Object -First 8 |
-  ForEach-Object { "[$($_.seq)] $($_.data.event)" }
+$t.turns | Select-Object turn, @{n="text";e={$_.stream.text.Substring(0,[Math]::Min(70,$_.stream.text.Length))}}, @{n="stop";e={$_.stream.stopReason}} | Format-Table -Wrap
 ```
 
 ```
-[4] message_start
-[6] content_block_start
-[8] content_block_delta
-...
+turn text                                                                    stop
+---- ----                                                                    ----
+   1 I'll read the file first.                                               tool_use
+   2 The bug is in `src/math.ts`, in the `add` function: ...                end_turn
 ```
 
-Xem một khung đầy đủ:
+`frameCount` cho biết một lượt cần bao nhiêu khung SSE (11 và 60 ở trên). Con số này
+không còn chiếm chỗ trong file, nhưng vẫn được giữ vì nó nói lên chi phí stream.
+
+### 4.4. Agent gọi tool gì, nhận lại gì?
+
+`input` và `result` nằm **cạnh nhau** trong cùng một object, không phải ghép từ hai record:
 
 ```powershell
-($t.records | Where-Object kind -eq "sse.frame")[2].data | ConvertTo-Json
+$t.turns | ForEach-Object { $_.tools } |
+  Select-Object name, @{n="input";e={$_.input | ConvertTo-Json -Compress}}, @{n="error";e={$_.result.isError}}, @{n="result";e={$_.result.content.Substring(0,[Math]::Min(60,$_.result.content.Length))}} |
+  Format-Table -Wrap
 ```
 
-```json
-{
-  "event": "content_block_delta",
-  "data": "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"I\"}}"
-}
-```
-
-`data` vẫn là **chuỗi JSON gốc**, chưa parse. Đây là bằng chứng "đúng byte gateway gửi".
-
-### 4.3. Câu hỏi: agent gọi tool gì, nhận lại gì?
-
-```powershell
-$t.records | Where-Object { $_.kind -like "tool.*" } |
-  ForEach-Object { "[$($_.seq)] $($_.kind) $($_.data.name) → $(if ($_.data.content) { $_.data.content.Substring(0, [Math]::Min(60, $_.data.content.Length)) } else { ($_.data.input | ConvertTo-Json -Compress) })" }
-```
-
-```
-[16] tool.start read_file → {"path":"src/math.ts"}
-[17] tool.end   read_file → /** Adds two numbers. Intentionally buggy: fails on negatives.
-```
-
-### 4.4. Câu hỏi quan trọng nhất: lượt 2 gửi gì cho model?
+### 4.5. Quan trọng nhất: lượt 2 gửi gì cho model?
 
 Đây là chỗ bạn thấy **tool result được nhét vào conversation như thế nào**:
 
 ```powershell
-$req2 = ($t.records | Where-Object kind -eq "request")[1]
-$req2.data.request.messages | ForEach-Object {
+$t.turns[1].request.messages | ForEach-Object {
   "[$($_.role)] " + $(if ($_.content -is [string]) { $_.content } else { $_.content | ConvertTo-Json -Compress -Depth 5 })
 }
 ```
 
 ```
 [user] Read src/math.ts and tell me the bug
-[assistant] {"type":"tool_use","id":"toolu_vrtx_01ToD...","name":"read_file","input":{"path":"src/math.ts"}}
-[user] {"type":"tool_result","tool_use_id":"toolu_vrtx_01ToD...","content":"/** Adds two numbers...**/"}
+[assistant] [{"type":"text","text":"I'll read the file first."},{"type":"tool_use","id":"toolu_...","name":"read_file","input":{"path":"src/math.ts"}}]
+[user] [{"type":"tool_result","tool_use_id":"toolu_...","content":"/** Adds two numbers...**/"}]
 ```
 
 Ba dòng đó là **toàn bộ cơ chế agent**. Không có gì bí ẩn hơn: model nói "tôi cần
@@ -239,54 +288,67 @@ Ba dòng đó là **toàn bộ cơ chế agent**. Không có gì bí ẩn hơn: 
 Lưu ý `tool_use_id` ở dòng 2 và 3 **giống hệt nhau** — đó là cái nối hai block lại.
 Nếu id khác nhau, model sẽ báo lỗi.
 
-### 4.5. Câu hỏi: tốn bao nhiêu, bao nhiêu lượt?
+### 4.6. Tốn bao nhiêu, lỗi không?
 
 ```powershell
-($t.records | Where-Object kind -eq "run.end").data |
-  ConvertTo-Json -Depth 4
+$t.summary | ConvertTo-Json -Depth 4
 ```
 
 ```json
 {
   "turns": 2,
+  "toolCalls": 1,
+  "failedToolCalls": 0,
+  "usage": { "inputTokens": 2381, "outputTokens": 173, "estimated": true },
   "stopReason": "end_turn",
-  "text": "The bug is in the negative branch...",
-  "messageCount": 5,
-  "usage": { "inputTokens": 2898, "outputTokens": 300, "estimated": true }
+  "failed": false
 }
 ```
 
-`turns: 2` = 2 lần gọi HTTP. `messageCount: 5` = user + assistant + user(tool_result)
-+ assistant... đọc lại `request #2` để đối chiếu.
+`failed: false` là quan trọng: khi gateway trả 503 (đã gặp thật), summary thành
+
+```json
+"failed": true,
+"failure": { "turn": 1, "status": 503, "error": "upstream timeout" }
+```
+
+Không còn cảnh "chạy xong mà summary rỗng, tưởng parser hỏng".
 
 ---
 
 ## Phần 5. Bảng tra cứu nhanh (jq)
 
-Nếu có `jq` (hoặc dùng `ConvertFrom-Json`):
+Format mới làm truy vấn đơn giản hơn hẳn: `turns` là mảng, không phải lọc theo `kind`.
 
 ```bash
-# mọi loại record và số lượng
-jq -r '.records[].kind' trace.json | sort | uniq -c
+# tổng quan
+jq '.summary' trace.json
 
-# request body của lượt 1
-jq '.records[] | select(.kind=="request") | .data.request.messages' trace.json
+# mỗi lượt gửi bao nhiêu message, dừng vì gì
+jq -r '.turns[] | "T\(.turn) msgs=\(.request.messages|length) stop=\(.stream.stopReason)"' trace.json
 
-# chỉ các tool call
-jq '.records[] | select(.kind|startswith("tool"))' trace.json
+# text model nói ở từng lượt
+jq -r '.turns[] | "--- T\(.turn) ---\n\(.stream.text)"' trace.json
 
-# usage cuối cùng
-jq '.records[] | select(.kind=="run.end") | .data.usage' trace.json
+# mọi tool call, kể cả lỗi
+jq '.turns[].tools[] | {name, input, isError: .result.isError}' trace.json
 
-# các khung SSE thô
-jq -r '.records[] | select(.kind=="sse.frame") | "\(.seq)\t\(.data.event)"' trace.json
+# tool call lỗi
+jq '.turns[].tools[] | select(.result.isError)' trace.json
+
+# messages gửi trong lượt 2
+jq '.turns[1].request.messages' trace.json
+
+# bản thô (chỉ khi có TRACE_RAW=1)
+jq '.raw[] | select(.kind=="sse.frame") | .data.event' trace.json
 ```
 
 Trong PowerShell không có `jq`:
 
 ```powershell
 $t = Get-Content trace.json -Raw | ConvertFrom-Json
-$t.records | Group-Object kind | Sort-Object Name | Format-Table Name, Count
+$t.summary
+$t.turns | Select-Object turn, @{n="msgs";e={$_.request.messages.Count}}, @{n="stop";e={$_.stream.stopReason}}
 ```
 
 ---
