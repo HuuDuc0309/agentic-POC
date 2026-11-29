@@ -113,6 +113,11 @@ all three tests pass. Read the file first."*
 | Token | 4095 in / 117 out (`estimated: true`) |
 | Tool result lớn nhất | 478 ký tự — **trần 16 000 chưa bao giờ bị chạm** |
 
+*(Chạy lại cùng prompt khi viết `docs/phase3-code-walkthrough.md`, cùng ngày: 5
+lượt nhưng **6** tool call, vì model đọc thêm `test/math.test.ts` và `README.md`.
+Cùng kết quả 3/3 pass. Số tool call không phải hằng số — nó phụ thuộc model chọn
+đọc bao nhiêu file, nên đừng dùng nó làm tiêu chí eval.)*
+
 **11. Model sửa bug theo cách không ai đoán trước — và đó là lý do phải đọc
 diff.** Bug cố ý là nhánh `if (a < 0 || b < 0) return a - b;`. Model không đổi
 `a - b` thành `a + b`; nó **xoá cả nhánh** vì `a + b` vốn đã đúng với số âm.
@@ -128,7 +133,9 @@ trôi chảy; thứ đáng tin là `edit_file` đã làm gì, và trace ghi lạ
   file lớn hay một `node --test` nhiều output. Phase 4 sẽ phải đo.
 - **`search_files` chưa chứng minh được giá trị.** Trên repo 3 file, model luôn
   đi `list_files` → `read_file`, không hề search. Tool có thể thừa — hoặc cần
-  một repo lớn hơn để đánh giá. Chưa có số liệu.
+  một repo lớn hơn để đánh giá. Chưa có số liệu. *(Đo lại khi viết
+  `docs/phase3-code-walkthrough.md`: bản thân tool chạy đúng — 10 match, đúng
+  format `path:line: text` — nhưng lần chạy thật vẫn 0 lần gọi.)*
 - **Lỗi của tool là lời khuyên, và model tin nó.** Nếu `notFound()` chẩn đoán
   sai (ví dụ bảo "khác whitespace" khi thật ra sai file), model sẽ đi sai
   hướng mà không nghi ngờ. Chưa đo tỉ lệ retry sau một tool result lỗi.
@@ -136,13 +143,25 @@ trôi chảy; thứ đáng tin là `edit_file` đã làm gì, và trace ghi lạ
   tiền tố, nhưng script đó do `package.json` trong sandbox định nghĩa — một
   `"test": "rm -rf ~"` sẽ chạy. Hiện sandbox chỉ chứa fixture của ta nên chưa
   nguy hiểm, nhưng đây là lỗ mà Phase 5 (permission) phải bịt, không phải
-  allowlist này.
+  allowlist này. *(Đo khi viết walkthrough: trên Windows lỗ này **chưa khai thác
+  được** vì `npm`/`npx`/`pnpm` không spawn được với `shell: false` — xem mục
+  dưới. Đó là may mắn của môi trường, không phải đã sửa.)*
+- **Nửa allowlist của `shell_exec` không chạy được trên Windows.** Đo bằng
+  `spawn(..., {shell:false})`: `node`, `git`, `ls`, `dir`, `echo` chạy;
+  `npm`/`npx`/`pnpm` trả `ENOENT` (chúng là shim `.cmd`/`.ps1`, và `.cmd` trả
+  `EINVAL`); `type` trả `ENOENT` vì nó là builtin của cmd, không phải file.
+  Repo này chạy test bằng `node --test` nên chưa ai thấy thiếu — nhưng đây là
+  loại "đặc tả đúng trên giấy, sai trên máy" phải biết.
 - **Sandbox là jail theo đường dẫn, không phải theo OS.** `assertInside` kiểm
   symlink tại thời điểm gọi, nhưng giữa lúc kiểm và lúc `readFile` vẫn có khe
   TOCTOU. Với bài học thì đủ; để chạy code người lạ thì không.
 - **Hai tool call trong một lượt thì loop vẫn chạy tuần tự.** Phase 2 đã đo được
-  `high` phát 2 `tool_use` song song; lần này model không làm vậy. Chưa đo cái
-  giá latency thật của việc xếp hàng khi model *có* phát song song.
+  `high` phát 2 `tool_use` song song. *(Chạy lại khi viết
+  `docs/phase3-code-walkthrough.md`: lần này **có** phát song song — lượt 1 là
+  `list_files` + `read_file`, lượt 2 là 2 `read_file` — và loop chạy nối tiếp
+  đúng như thiết kế. Giá thật: 11 ms thay vì 9 ms.)* Cái chưa đo là khi một tool
+  chậm (một `node --test` 2–3 s) nằm cạnh một tool nhanh; lúc đó xếp hàng mới
+  tốn thật.
 - **`strict()` trên zod object → `additionalProperties: false`.** Model thêm
   field lạ thì bị validator bắt. Nhưng chưa đo xem có route nào lặng lẽ bỏ qua
   `additionalProperties` và gửi field đó đi không.

@@ -185,7 +185,8 @@ trace: on -> E:\agentic-POC\trace.json
 Cùng với `request` của lượt, nó là dữ liệu để Phase 4/5 quyết định có nên chạy
 tool song song không.
 
-Chi tiết đầy đủ: `docs/phase1-trace-json.md`.
+Chi tiết đầy đủ: `docs/phase1-trace-json.md`. Cách đọc code Phase 3 theo từng file:
+`docs/phase3-code-walkthrough.md`.
 
 ---
 

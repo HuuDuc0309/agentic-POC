@@ -50,7 +50,7 @@ cut from Phase 9/10/11 — they sit behind Phase 8, so losing them breaks nothin
 | 0 | Scaffold | 2 | ✅ `pnpm test` green, 6 packages resolve, seed repo in `sandbox/` |
 | 1 | Raw SSE loop | 3.5 | ✅ `pnpm agent "..."` answers by calling 2 hardcoded tools |
 | 2 | Provider layer | 3 | ✅ Offline tests; `high` streams and completes |
-| 3 | Tool registry + 6 tools | 3.5 | ✅ Agent fixed the seeded bug in `sandbox/` (3/3 tests), trace shows 5 tool calls |
+| 3 | Tool registry + 6 tools | 3.5 | ✅ Agent fixed the seeded bug in `sandbox/` (3/3 tests); trace shows 5–6 tool calls (it depends on how many files the model chooses to read) |
 | 4 | Context + compaction | 2.5 | 30-turn conversation, `/trace` shows the compaction |
 | 5 | Permissions + hooks | 2.5 | `shell_exec` blocked until approved |
 | 6 | Session + trace + evals | 2.5 | `--resume` continues; `pnpm eval` runs 5 tasks |
