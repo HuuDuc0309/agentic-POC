@@ -124,6 +124,58 @@ Remove-Item Env:\TOOL_EXCLUDE
 Kiểm tra tool chạy nhanh/chậm thế nào: `tool.end.durationMs` trong trace (Phase 3
 thêm vào). Trên `high`, một lượt 5 tool có `shell_exec` 164ms, các tool file 2–10ms.
 
+### 4c. Compaction (Phase 4) — tắt mặc định
+
+`CONTEXT_MAX_TOKENS` là công tắc duy nhất. Không đặt thì loop không có context
+manager và hành vi **y hệt Phase 3**.
+
+```powershell
+$env:CONTEXT_MAX_TOKENS="1800"     # PHẢI cao hơn sàn ~1214, xem dưới
+corepack pnpm agent "Fix the bug in src/math.ts so all three tests pass"
+Remove-Item Env:\CONTEXT_MAX_TOKENS
+```
+
+Mỗi lần chạy in một dòng ra stderr:
+
+```
+context: compact above 1800 tokens, keep 0.4
+```
+
+Khi nén xảy ra:
+
+```
+compacted — 5 messages, 1947 -> 1809 tokens (estimate)
+```
+
+Đọc lý do từng lượt (kể cả khi **không** nén — đó mới là chỗ hay):
+
+```powershell
+node -e "const t=require('./trace.json'); for (const x of t.turns) console.log(x.turn, x.context ? (x.context.compacted ? x.context.tokensBefore+' -> '+x.context.tokensAfter : x.context.reason) : '(no context)')"
+```
+
+Ba biến phụ:
+
+| Biến | Mặc định | Nghĩa |
+|---|---|---|
+| `CONTEXT_KEEP_FRACTION` | `0.4` | Tỉ lệ **trọng lượng** hội thoại giữ nguyên văn (không phải số message) |
+| `CONTEXT_REMOTE_COUNT` | `0` | `1` = đếm token bằng endpoint thật, tốn thêm 1 round trip **mỗi lượt** |
+| `CONTEXT_MAX_TOKENS` | `0` | `0` = tắt |
+
+**Sàn không thể nén xuống dưới: ~1 214 token** (`system` + 6 tool schema) trên
+repo này. Đặt ngân sách thấp hơn thì nén bị từ chối và nói rõ:
+
+```
+compacted: false — budget 900 is below the irreducible cost (system + tool schemas = 1214 tokens)
+```
+
+Đó là cố ý: bản đầu tiên không có guard này đã nén **18 lần trong một lượt**,
+mỗi lần tốn một model call, và không lần nào xuống dưới ngân sách. Sàn tăng lên
+mỗi khi thêm tool, nên con số này sẽ hết đúng ở Phase 7.
+
+Chi tiết đầy đủ: `docs/phases/04-context.md`. Bức tranh lớn kèm sơ đồ:
+`docs/phase4-overview.md`. Đọc code Phase 4 theo từng file:
+`docs/phase4-code-walkthrough.md`.
+
 ---
 
 ## 5. REPL (nhiều lượt, giữ history)

@@ -12,6 +12,9 @@
   "scripts": {
     "typecheck": "tsc --build"
   },
+  "devDependencies": {
+    "@ai-agent/providers": "workspace:*"
+  },
   "dependencies": {
     "@ai-agent/core": "workspace:*"
   }

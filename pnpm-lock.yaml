@@ -47,6 +47,10 @@ importers:
       '@ai-agent/core':
         specifier: workspace:*
         version: link:../core
+    devDependencies:
+      '@ai-agent/providers':
+        specifier: workspace:*
+        version: link:../providers
 
   packages/core:
     dependencies:

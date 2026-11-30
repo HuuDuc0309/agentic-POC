@@ -51,7 +51,7 @@ cut from Phase 9/10/11 — they sit behind Phase 8, so losing them breaks nothin
 | 1 | Raw SSE loop | 3.5 | ✅ `pnpm agent "..."` answers by calling 2 hardcoded tools |
 | 2 | Provider layer | 3 | ✅ Offline tests; `high` streams and completes |
 | 3 | Tool registry + 6 tools | 3.5 | ✅ Agent fixed the seeded bug in `sandbox/` (3/3 tests); trace shows 5–6 tool calls (it depends on how many files the model chooses to read) |
-| 4 | Context + compaction | 2.5 | 30-turn conversation, `/trace` shows the compaction |
+| 4 | Context + compaction | 2.5 | ✅ Compaction fired twice on a real run (1 947 → 1 809, 2 185 → 1 921 tokens) and the agent still fixed the bug, 3/3 tests. Documented failure: a budget below the 1 214-token floor compacted 18× in one turn |
 | 5 | Permissions + hooks | 2.5 | `shell_exec` blocked until approved |
 | 6 | Session + trace + evals | 2.5 | `--resume` continues; `pnpm eval` runs 5 tasks |
 | 7 | MCP client | 2.5 | Same task, MCP tool instead of built-in tool |
@@ -100,6 +100,19 @@ cut from Phase 9/10/11 — they sit behind Phase 8, so losing them breaks nothin
   it, and Phase 5 needs a per-tool permission prompt. `tool.end.durationMs` is
   recorded so a later phase can decide with data: on `high`, a 5-call turn spent
   164 ms in `shell_exec` and 2–10 ms in each file tool.
+- **Compaction has a floor you cannot summarise below.** `system` + the 6 tool
+  schemas is ~1 214 tokens on this repo. A `CONTEXT_MAX_TOKENS` under that turns
+  compaction into a loop: measured 18 summaries in one turn, every one paying a
+  model call and none getting under budget. The compactor now refuses and says
+  why. The floor rises with every tool added, so a budget calibrated today will
+  stop working in Phase 7.
+- **A summary is a model's account of evidence, and it can be both wrong and
+  bigger than what it replaced.** Three guards, each from a measured failure:
+  discard a note that does not shrink the request (measured 1 661 → 1 770);
+  rewrite an earlier note instead of stacking a second one on top (stacking
+  produced two contradictory notes and the model re-read `src/math.ts` 13 times);
+  never flatten a `tool_use` block into the note's text (that orphans the
+  matching `tool_result` and the API rejects the conversation).
 - **`shell_exec` uses an allowlist, and `npm run <script>` is a known hole.**
   The prefix is allowed, the script body is whatever `package.json` says. Fine
   for our own fixture; Phase 5's permission layer must close it.

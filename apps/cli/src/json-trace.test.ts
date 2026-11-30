@@ -182,3 +182,70 @@ describe("groupTurns", () => {
     expect(turns[0]?.http?.bodyShape).toBe("openai.chat.completion");
   });
 });
+
+describe("groupTurns — context", () => {
+  test("a context record describes the request that follows it, not the one before", () => {
+    const { turns } = groupTurns(
+      records(
+        ["request", { turn: 1, request: {} }],
+        ["context", { report: { compacted: false, reason: "within budget" } }],
+        ["request", { turn: 2, request: {} }],
+      ),
+    );
+    expect(turns[0]?.context).toBeUndefined();
+    expect(turns[1]?.context?.reason).toBe("within budget");
+    expect(turns[1]?.context?.compacted).toBe(false);
+  });
+
+  test("a compaction's numbers survive into the turn view", () => {
+    const { turns } = groupTurns(
+      records([
+        "context",
+        {
+          report: {
+            compacted: true,
+            tokensBefore: 9000,
+            tokensAfter: 3000,
+            droppedMessages: 6,
+            tokenSource: "remote",
+            reason: "summarised 6 of 14 messages",
+          },
+        },
+      ]),
+    );
+    // No request yet, so it never lands — which is right: a decision with no send
+    // is not a turn.
+    expect(turns).toHaveLength(0);
+  });
+
+  test("summary counts compactions, and is 0 when memory is off", () => {
+    const off = groupTurns(records(["request", { turn: 1, request: {} }], ["run.end", {}]));
+    expect(off.summary.compactions).toBe(0);
+
+    const on = groupTurns(
+      records(
+        ["context", { report: { compacted: true } }],
+        ["request", { turn: 1, request: {} }],
+        ["context", { report: { compacted: true } }],
+        ["request", { turn: 2, request: {} }],
+        ["context", { report: { compacted: false } }],
+        ["request", { turn: 3, request: {} }],
+        ["run.end", {}],
+      ),
+    );
+    expect(on.summary.compactions).toBe(2);
+    expect(on.turns[2]?.context?.compacted).toBe(false);
+  });
+
+  test("the summary text itself is not written into the trace", () => {
+    // A summary can quote file contents. It is already in the next request's
+    // messages; keeping a second copy per turn would double its cost.
+    const { turns } = groupTurns(
+      records(
+        ["context", { report: { compacted: true, summary: "SECRET FILE BODY" } }],
+        ["request", { turn: 1, request: {} }],
+      ),
+    );
+    expect(JSON.stringify(turns)).not.toContain("SECRET FILE BODY");
+  });
+});

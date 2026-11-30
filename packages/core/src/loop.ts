@@ -18,12 +18,13 @@
  *     cheap defence; the real one is that tools must make progress.
  */
 
+import type { ContextManager, ContextReport } from "./context.js";
 import { applyEvent, type Draft, finalizeToolInputs, newDraft } from "./events.js";
 import type { ToolResultBlock, ToolUseBlock, TurnMessage } from "./messages.js";
 import type { ModelProvider, TurnEvent, TurnRequest } from "./provider.js";
 import { ToolRegistry } from "./registry.js";
 import type { RetryInfo } from "./retry.js";
-import type { Tool, ToolContext } from "./tools.js";
+import type { Tool, ToolContext, ToolSpec } from "./tools.js";
 import type { TraceSink } from "./trace.js";
 
 /**
@@ -60,8 +61,24 @@ export interface LoopOptions {
    */
   maxToolOutputChars?: number;
   temperature?: number;
+  /**
+   * Optional memory manager. Called before *every* provider call, not once per
+   * user turn.
+   *
+   * Why before every call: one `run()` can make 20 provider calls, and the
+   * conversation grows with each tool result. Deciding only at the top of a turn
+   * means the decision is made on the smallest the conversation will ever be —
+   * so the big request in the middle of the turn never gets looked at. The cost
+   * of this choice is one measurement per call, which is why the default
+   * implementation measures locally and only asks the gateway when told to.
+   *
+   * Absent means no compaction: the loop behaves exactly as it did in Phase 3.
+   */
+  context?: ContextManager;
   /** `stream` unless the caller asks for the batch path. */
   turnMode?: TurnMode;
+  /** Called when a compaction actually replaced messages. */
+  onCompact?: (report: ContextReport) => void;
   /** Cancels an in-flight provider request and any running tool. */
   signal?: AbortSignal;
   /** Streamed to the caller as they happen: text, thinking, usage, stop. */
@@ -83,12 +100,27 @@ export interface LoopOptions {
 }
 
 export interface LoopResult {
-  /** The final conversation, ready to persist in Phase 6. */
+  /**
+   * The final conversation, ready to persist in Phase 6.
+   *
+   * When a compaction fired this is the *shortened* conversation, and the caller
+   * must adopt it — the summary is now the only copy of the dropped turns. When
+   * none fired it is the caller's history plus this turn, as in Phase 3.
+   */
   messages: TurnMessage[];
   /** Text of the last assistant turn — what a CLI prints. */
   text: string;
   /** `stop` reason of the last provider turn. */
   stopReason: string;
+  /**
+   * Every compaction this turn performed, in order. Empty on a normal run.
+   *
+   * Returned rather than only traced because the caller has to act on it: a REPL
+   * keeps its own `history` array, and a compaction that is not written back is
+   * recomputed from the full history on the next turn — paying for the summary
+   * twice and never actually shrinking. `context` is the last one, for a log line.
+   */
+  compactions: ContextReport[];
   /** How many provider calls this turn cost. */
   turns: number;
   /** Last usage figures seen, useful for a trace line. */
@@ -143,12 +175,17 @@ export class AgentLoop {
   async run(history: TurnMessage[], userText: string, cwd: string): Promise<LoopResult> {
     const { model, system, maxTokens } = this.options;
     const maxTurns = this.options.maxTurns ?? 20;
-    const messages: TurnMessage[] = [...history, { role: "user", content: userText }];
+    // `session` is what this turn has accumulated *including* the caller's
+    // history. The caller's array is never mutated; `session` diverges from it
+    // only when a compaction replaces messages, and the caller gets the new
+    // version back in `LoopResult.messages`.
+    let session: TurnMessage[] = [...history, { role: "user", content: userText }];
     const toolSpecs = this.tools.specs();
 
     let usage: LoopResult["usage"] = null;
     let turns = 0;
     let answeredBy: string | null = null;
+    const compactions: ContextReport[] = [];
 
     const wire = this.chooseWire();
     const usingComplete = wire === "complete";
@@ -167,7 +204,24 @@ export class AgentLoop {
 
     while (turns < maxTurns) {
       turns += 1;
-      const request: TurnRequest = { model, system, messages, tools: toolSpecs, maxTokens };
+
+      // Compact before *every* provider call, not once per user turn: the
+      // request that actually overflows the budget is usually the one after a
+      // chain of tool results, mid-turn. A manager that decides nothing changed
+      // returns the same array, so the common path adds one local measurement.
+      //
+      // Reassigning `session` is the whole point: a compaction that is used for
+      // the request but not written back would be recomputed on the next call,
+      // paying for every summary twice and never actually shrinking anything.
+      session = await this.prepareMessages(session, toolSpecs, compactions);
+
+      const request: TurnRequest = {
+        model,
+        system,
+        messages: session,
+        tools: toolSpecs,
+        maxTokens,
+      };
       if (this.options.temperature !== undefined) request.temperature = this.options.temperature;
       if (this.options.signal !== undefined) request.signal = this.options.signal;
       if (this.options.trace !== undefined) request.trace = this.options.trace;
@@ -200,7 +254,10 @@ export class AgentLoop {
 
       finalizeToolInputs(draft);
       const assistant: TurnMessage = { role: "assistant", content: draft.blocks };
-      messages.push(assistant);
+      // Append to `session`, not to `request.messages`: when a compaction fired,
+      // `messages` is the shortened copy. Building the next state on top of the
+      // copy would keep the summary AND the full history, growing the file.
+      session.push(assistant);
       this.trace("assistant", { turn: turns, stopReason, content: assistant.content });
 
       const toolCalls = draft.blocks.filter((b): b is ToolUseBlock => b.type === "tool_use");
@@ -209,17 +266,18 @@ export class AgentLoop {
           turns,
           stopReason,
           usage,
-          text: textOfLast(messages),
-          messageCount: messages.length,
+          text: textOfLast(session),
+          messageCount: session.length,
           wire,
           model: answeredBy,
         });
         return {
-          messages,
-          text: textOfLast(messages),
+          messages: session,
+          text: textOfLast(session),
           stopReason,
           turns,
           usage,
+          compactions,
           wire,
           model: answeredBy,
         };
@@ -229,7 +287,7 @@ export class AgentLoop {
       for (const call of toolCalls) {
         results.push(await this.runTool(call, cwd, turns));
       }
-      messages.push({ role: "user", content: results });
+      session.push({ role: "user", content: results });
     }
 
     this.trace("run.limit", { turns, maxTurns });
@@ -269,6 +327,44 @@ export class AgentLoop {
 
   private trace(kind: string, data: Record<string, unknown>): void {
     this.options.trace?.record(kind, data);
+  }
+
+  /**
+   * Ask the memory manager what to send, and record what it decided.
+   *
+   * Every report is traced, including the ones where nothing happened — the
+   * reason string is what tells "under budget" apart from "could not find a safe
+   * cut". Only an actual compaction is pushed to `compactions` and announced,
+   * because those are the ones a caller must act on.
+   */
+  private async prepareMessages(
+    session: TurnMessage[],
+    toolSpecs: ToolSpec[],
+    compactions: ContextReport[],
+  ): Promise<TurnMessage[]> {
+    const context = this.options.context;
+    if (context === undefined) return session;
+
+    const result = await context.prepare({
+      model: this.options.model,
+      system: this.options.system,
+      messages: session,
+      tools: toolSpecs,
+      ...(this.options.signal === undefined ? {} : { signal: this.options.signal }),
+    });
+
+    this.trace("context", { report: { ...result.report, summary: undefined } });
+    if (!result.report.compacted) return session;
+
+    compactions.push(result.report);
+    this.trace("context.compacted", {
+      tokensBefore: result.report.tokensBefore,
+      tokensAfter: result.report.tokensAfter,
+      droppedMessages: result.report.droppedMessages,
+      tokenSource: result.report.tokenSource,
+    });
+    this.options.onCompact?.(result.report);
+    return result.messages;
   }
 
   private async runTool(call: ToolUseBlock, cwd: string, turn: number): Promise<ToolResultBlock> {

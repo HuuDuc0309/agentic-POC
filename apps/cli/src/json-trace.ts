@@ -80,6 +80,18 @@ interface TurnView {
   };
   tools: ToolView[];
   assistant?: unknown;
+  /**
+   * What the memory manager decided for this turn. Present only when a manager
+   * is configured; absent means Phase 3 behaviour, not "compaction did nothing".
+   */
+  context?: {
+    compacted: boolean;
+    tokensBefore: number;
+    tokensAfter: number;
+    droppedMessages: number;
+    tokenSource: string;
+    reason: string;
+  };
 }
 
 export class JsonFileTrace implements TraceSink {
@@ -161,6 +173,12 @@ export function groupTurns(records: TraceRecord[]): {
   let current: TurnView | null = null;
   let runStart: Record<string, unknown> | undefined;
   let runEnd: Record<string, unknown> | undefined;
+  /**
+   * A `context` record is written *before* the `request` it describes — the loop
+   * has to decide what to send before it can record sending it. Buffered here so
+   * the decision lands on the turn it belongs to instead of the previous one.
+   */
+  let pendingContext: TurnView["context"] | undefined;
 
   for (const record of records) {
     const data = record.data;
@@ -171,6 +189,20 @@ export function groupTurns(records: TraceRecord[]): {
     }
     if (record.kind === "run.end" || record.kind === "run.limit") {
       runEnd = data;
+      continue;
+    }
+    if (record.kind === "context") {
+      // `context.compacted` carries the same numbers plus the outcome; the plain
+      // `context` record is the one that says "checked, and here is why not".
+      const report = (data.report ?? {}) as Record<string, unknown>;
+      pendingContext = {
+        compacted: report.compacted === true,
+        tokensBefore: Number(report.tokensBefore ?? 0),
+        tokensAfter: Number(report.tokensAfter ?? 0),
+        droppedMessages: Number(report.droppedMessages ?? 0),
+        tokenSource: String(report.tokenSource ?? "estimate"),
+        reason: String(report.reason ?? ""),
+      };
       continue;
     }
     if (record.kind === "request") {
@@ -189,7 +221,9 @@ export function groupTurns(records: TraceRecord[]): {
         },
         stream: { text: "", frameCount: 0, eventCount: 0, toolCalls: [] },
         tools: [],
+        ...(pendingContext === undefined ? {} : { context: pendingContext }),
       };
+      pendingContext = undefined;
       turns.push(current);
       continue;
     }
@@ -298,6 +332,9 @@ export function groupTurns(records: TraceRecord[]): {
     // Zero is the honest answer for "did this run wait on the quota", so the key
     // is always present instead of appearing only on a bad day.
     retries: turns.reduce((sum, t) => sum + (t.http?.retries?.length ?? 0), 0),
+    // Same reasoning: a run with memory configured that compacted zero times is
+    // a fact worth reporting, and an absent key would read as "not measured".
+    compactions: turns.filter((t) => t.context?.compacted === true).length,
     usage: runEnd?.usage ?? lastUsage(turns),
     stopReason: runEnd?.stopReason ?? turns.at(-1)?.stream.stopReason,
     text: runEnd?.text ?? turns.at(-1)?.stream.text,

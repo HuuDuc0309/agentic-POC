@@ -19,7 +19,7 @@ import { cp, mkdir, rm } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
-
+import { createCompactor } from "@ai-agent/context";
 import { AgentLoop, ToolRegistry, type TurnMessage, type TurnMode } from "@ai-agent/core";
 import { NineRouterProvider } from "@ai-agent/providers";
 import { builtinTools } from "@ai-agent/tools";
@@ -63,6 +63,27 @@ const retryAttempts = Number(process.env.RETRY_ATTEMPTS ?? 4);
  * absolute path still wins, because `resolve` ignores the base in that case.
  */
 const traceFile = tracePath === undefined ? undefined : resolve(repoRoot, tracePath);
+
+/**
+ * Token ceiling for one request. Compaction fires above it.
+ *
+ * 0 (or an unparseable value) disables compaction, which is the honest default:
+ * Phase 3's behaviour is the baseline, and Phase 4 is opt-in so the difference
+ * between the two can be measured with the same prompt.
+ *
+ * The number is a *budget you set*, not the model's limit: the sandbox
+ * conversation never approaches the real context window, so compaction here is
+ * about cost and latency, not about avoiding an API error.
+ */
+const contextMaxTokens = Number(process.env.CONTEXT_MAX_TOKENS ?? 0);
+/** Fraction of conversation weight kept verbatim after a compaction. */
+const contextKeepFraction = Number(process.env.CONTEXT_KEEP_FRACTION ?? 0.4);
+/**
+ * Use the gateway's exact token count instead of the local estimate. Off by
+ * default: the loop asks before every provider call, so the exact counter adds
+ * one HTTP round trip per call. See `createCompactor`.
+ */
+const contextRemoteCount = process.env.CONTEXT_REMOTE_COUNT === "1";
 
 const SYSTEM = [
   "You are a coding agent working inside a small sandbox repository.",
@@ -158,6 +179,27 @@ async function main(): Promise<void> {
     retryAttempts,
     retryMaxDelayMs: retryMaxWaitMs,
   });
+
+  // Memory is opt-in. `CONTEXT_MAX_TOKENS` is the only switch: with it unset the
+  // loop gets no manager and Phase 3's behaviour is reproduced exactly.
+  const context =
+    Number.isFinite(contextMaxTokens) && contextMaxTokens > 0
+      ? createCompactor(provider, {
+          model,
+          maxTokens: contextMaxTokens,
+          keepFraction: Number.isFinite(contextKeepFraction) ? contextKeepFraction : 0.4,
+          // The note is not the answer; it is a handover. A tight cap here is the
+          // cheapest way to keep compaction from costing more than it saves.
+          summaryMaxTokens: 512,
+          remoteCount: contextRemoteCount,
+        })
+      : undefined;
+  process.stderr.write(
+    context === undefined
+      ? "context: off (set CONTEXT_MAX_TOKENS=8000 to enable compaction)\n"
+      : `context: compact above ${contextMaxTokens} tokens, keep ${contextKeepFraction}\n`,
+  );
+
   const loop = new AgentLoop({
     provider,
     tools: registry,
@@ -165,7 +207,17 @@ async function main(): Promise<void> {
     system: SYSTEM,
     maxTokens: 2048,
     turnMode,
+    ...(context === undefined ? {} : { context }),
     ...(trace === undefined ? {} : { trace }),
+    onCompact: (report) => {
+      // On stderr: it is a runtime event, not part of the answer. The before/
+      // after numbers are the only way to tell "compaction ran" from "compaction
+      // was needed and did nothing".
+      process.stderr.write(
+        `\n\x1b[35mcompacted\x1b[0m — ${report.droppedMessages} messages, ` +
+          `${report.tokensBefore} → ${report.tokensAfter} tokens (${report.tokenSource})\n`,
+      );
+    },
     onEvent: (event) => {
       if (event.type === "text_delta") process.stdout.write(event.text);
       else if (event.type === "thinking_delta" && process.env.SHOW_THINKING === "1") {
